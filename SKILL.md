@@ -50,6 +50,11 @@ $M shot --app TradingView /tmp/tv.png && $M drag --app TradingView --at 620,410 
   app `mac` can reach. Bring an app forward only when the user asks, or with
   `--front` when nobody is using the Mac (below). (A menu item
   that opens a window can still bring its app forward: Finder "New Finder Window" did.)
+- **Never wake or hold the physical display.** Agent work uses the existing
+  BetterDisplay virtual display `MacBookScreen`, ordinary background Accessibility,
+  or `mac vnc`; none needs the room lit. Do not run `caffeinate -u`, `caffeinate -d`,
+  `caffeinate -dimsu`, or another display-wake command. A sleeping physical display
+  is not a blocker and needs no restoration when the work ends.
 - **Chain the whole task in one shell call**, checks included (`&&`). An agent
   turn costs 10–30 s and an action 0.1–0.3 s: one chat message sent step by step
   took 5 minutes, as one call about 10 s. You pick the steps yourself; `flow` is
@@ -197,9 +202,10 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
   cannot see (Passwords' toolbar Edit; click it `--at X,Y` from `shot`). It
   brings the app forward, refuses unless it really is in front, sends HID-level
   keys or a real click (the pointer goes back afterwards), then hands the front
-  back. It takes the screen for about a second, so use it only when nobody is
-  at the Mac. Displays asleep means that: wake them (`caffeinate -u -t 60 &`),
-  work, then `pmset displaysleepnow`. Type and submit in one call (`--submit`
+  back. It takes the session's front for about a second, so use it only when nobody is
+  at the Mac. A sleeping physical display stays asleep: work on BetterDisplay
+  `MacBookScreen`, or use `mac vnc` for a session that ignores background input. Type
+  and submit in one call (`--submit`
   presses Return in the same front session; a separate `key` call loses the
   field). A secure field shows no value in `dump` either way: check the result,
   not the field. Never answer "cannot type into it" before trying `--front`:
@@ -234,21 +240,21 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
   ```
   Screen Sharing must be on (System Settings > General > Sharing). Its key events
   arrive only one by one with pauses; `type` already paces them.
-- **A Mac nobody is watching.** Two blockers, not one, and they need different
-  tools — probe both before the first action, so it is never a surprise mid-task:
+- **A Mac nobody is watching.** Probe the lock before the first action, so it is
+  never a surprise mid-task:
   ```bash
   locked() { ioreg -n Root -d1 -a | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw - 2>/dev/null || echo false; }
   locked   # true = input needs VNC; absent or false = unlocked
-  pmset -g assertions | grep 'PreventUserIdleDisplaySleep'   # 0 = the display may sleep
   ```
-  - **Display asleep, unlocked.** `dump`, `click`, `type`, `shot` work; only real
-    HID (`--front`, macOS password sheets) needs it lit — `caffeinate -u -t 120 &`.
-    A `shot` of a sleeping-but-unlocked session still shows the windows.
+  - **Display asleep, unlocked.** `dump`, `click`, `type`, `shot` work. Real HID
+    (`--front`, macOS password sheets) uses BetterDisplay `MacBookScreen` or `mac vnc`,
+    never a physical-display wake. A `shot` of a sleeping-but-unlocked session still
+    shows the windows.
   - **Locked.** Reads work, no press does; unlock over `mac vnc` (next bullet).
     A `shot` showing a desktop with no menu bar is the wallpaper, i.e. locked.
-  - **While the work runs**, hold `caffeinate -dimsu &` and kill that exact PID
-    when done, so the session cannot re-lock halfway through a flow; then
-    `pmset displaysleepnow` if it was asleep before.
+  - **While the work runs**, if the Mac itself must stay awake, hold `caffeinate -ims &`
+    and kill that exact PID when done. These flags never wake or hold the display;
+    they do not replace the BetterDisplay virtual display or VNC for GUI input.
 - **Locked screen.** Apps keep running and `mac` still reads them (`dump` says
   so); mouse input and `shot` refuse, since the window has no frame. Unlock it
   through `mac vnc`, not through `loginwindow`: on macOS 27 the lock sheet has no
