@@ -1,8 +1,8 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  assessEffect, compactMessagesForCache, InvalidPlanError, parseAgentArgs, pruneOldImages,
-  resolveEngine, resolveProvider, runAgent, structuralSig, validateBatch,
+  assessEffect, compactMessagesForCache, effectiveEffort, formatSurfaceDelta, InvalidPlanError,
+  parseAgentArgs, pruneOldImages, resolveEngine, resolveProvider, runAgent, structuralSig, validateBatch,
 } from "../lib/agent.mjs";
 import { makeSolid, makeStriped, sseResponse } from "./helpers.mjs";
 
@@ -609,5 +609,242 @@ describe("runAgent end-to-end flows", () => {
     assert.equal(calls, 2);
     assert.ok(watchSigCalls >= 2);
     assert.equal(unsubCount, 2);
+  });
+
+  test("Phase 4: decoupled MAC_FLOW_* config, --effort auto-escalation, and 400 effort fallback", async () => {
+    // 1. MAC_FLOW_* overrides MAC_* / DECISION_* cleanly without touching outer agent env
+    const p = resolveProvider({}, {
+      MAC_MODEL: "outer-heavy",
+      MAC_FLOW_PROVIDER: "anthropic",
+      MAC_FLOW_MODEL: "inner-fast",
+      MAC_FLOW_API_KEY: "flow-key",
+    });
+    assert.equal(p.name, "anthropic");
+    assert.equal(p.model, "inner-fast");
+    assert.equal(p.key, "flow-key");
+    assert.equal(resolveEngine({}, { MAC_FLOW_MODEL: "inner-fast", TYPESAFE_API_KEY: "jev" }), "agent");
+
+    // 2. --effort defaults to low, respects MAC_FLOW_EFFORT and off->none, auto-escalates on zoom/repair/stuck
+    assert.equal(parseAgentArgs(["do task"], [], "", {}).effort, "low");
+    assert.equal(parseAgentArgs(["do task"], [], "", { MAC_FLOW_EFFORT: "medium" }).effort, "medium");
+    assert.equal(parseAgentArgs(["--effort", "off", "do task"], [], "", {}).effort, "none");
+    assert.equal(effectiveEffort("low"), "low");
+    assert.equal(effectiveEffort("low", { repair: 1 }), "medium");
+    assert.equal(effectiveEffort("low", { stuckStreak: 1 }), "medium");
+    assert.equal(effectiveEffort("medium", { activeZoom: true }), "high");
+    assert.equal(effectiveEffort("none", { repair: 1 }), null);
+
+    // 3. Anthropic sends output_config.effort=low, escalates to medium on zoom; OpenAI falls back cleanly on HTTP 400
+    const anthPayloads = [];
+    let aTurn = 0;
+    const thumb = makeSolid(40, 20, [10, 20, 30, 255]);
+    const aRes = await runAgent({
+      provider: { name: "anthropic", api: "anthropic", url: "https://example.test/v1/messages", key: "k", model: "m" },
+      o: { goal: "Test effort", steps: 4, vision: "always", values: [], allowRisky: false, dryRun: false, stream: false, effort: "low" },
+      surface: "test",
+      driver: {
+        observe: async () => makeObs("Win", []),
+        shot: async (opts) => ({
+          image: thumb,
+          encoded: { base64: opts?.crop ? "CROP" : "FULL", mediaType: "image/jpeg" },
+          ...(opts?.crop ? { region: { x: 100, y: 100, w: 300, h: 300 } } : {}),
+          winW: 1000,
+          winH: 500,
+        }),
+        act: async () => "ok",
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          anthPayloads.push(JSON.parse(req.body));
+          aTurn++;
+          if (aTurn === 1) return anthropicToolReply([{ action: "zoom", x: 100, y: 100, w: 300, h: 300, effect: "none" }], "t1");
+          return anthropicToolReply([{ action: "done", summary: "ok", effect: "none" }], "t2");
+        },
+      },
+    });
+    assert.equal(aRes.ok, true);
+    assert.deepEqual(anthPayloads[0].output_config, { effort: "low" });
+    assert.deepEqual(anthPayloads[1].output_config, { effort: "medium" });
+
+    // OpenAI-compatible endpoint rejecting reasoning_effort with HTTP 400 auto-retries without it and remembers
+    const oaiPayloads = [];
+    const oRes = await runAgent({
+      provider: { name: "custom", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Fallback effort", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "low" },
+      surface: "test",
+      driver: {
+        observe: async () => makeObs("Win", [{ ref: "1", role: "Button", label: "Next", kind: "CLICK" }]),
+        act: async () => "clicked Next",
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          const body = JSON.parse(req.body);
+          oaiPayloads.push(body);
+          if (body.reasoning_effort) {
+            return { ok: false, status: 400, text: async () => '{"error":"unknown field reasoning_effort"}' };
+          }
+          if (oaiPayloads.length === 2) return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "c1");
+          return openaiToolReply([{ action: "done", summary: "done", effect: "none" }], "c2");
+        },
+      },
+    });
+    assert.equal(oRes.ok, true);
+    assert.equal(oaiPayloads.length, 3);
+    assert.equal(oaiPayloads[0].reasoning_effort, "low");
+    assert.equal(oaiPayloads[1].reasoning_effort, undefined);
+    assert.equal(oaiPayloads[1].temperature, 0);
+    assert.equal(oaiPayloads[2].reasoning_effort, undefined);
+  });
+
+  test("Phase 4: dynamic label batch, multi-field fill (with local secrets + risk gate), and AX delta diff", async () => {
+    // 1. Risk gate blocks risky dynamic label even before ref exists
+    const riskyDyn = assessEffect({ action: "click", label: "Delete Account", effect: "none" }, null, "Settings");
+    assert.equal(riskyDyn.risky, true);
+    assert.equal(riskyDyn.effect, "delete");
+
+    // 2. Dynamic label + fill executes cross-dialog flow in 1 round, keeping secret value local
+    const items = [
+      { ref: "1", role: "Button", label: "Export...", kind: "CLICK" },
+      { ref: "2", role: "TextField", label: "Title", kind: "TYPE_TEXT" },
+      { ref: "3", role: "TextField", label: "Notes", kind: "TYPE_TEXT" },
+      { ref: "4", role: "Button", label: "Help", kind: "CLICK" },
+      { ref: "5", role: "Button", label: "Close", kind: "CLICK" },
+    ];
+    let stateObs = makeObs("Editor", items, ["Draft"]);
+    const acted = [];
+    const seenBodies = [];
+    let turn = 0;
+    const res = await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: {
+        goal: "Fill form and export PDF",
+        steps: 4,
+        vision: "never",
+        values: [{ name: "token", text: "TOP_SECRET_999" }],
+        allowRisky: false,
+        dryRun: false,
+        stream: false,
+        effort: "none",
+      },
+      surface: "test",
+      driver: {
+        observe: async () => stateObs,
+        act: async (step) => {
+          acted.push(step);
+          if (step.action === "fill") {
+            stateObs = makeObs("Editor", [
+              items[0],
+              { ...items[1], value: "Q4" },
+              { ...items[2], value: "TOP_SECRET_999" },
+              items[3],
+              items[4],
+            ], ["Draft", "Exported"]);
+            return "filled 2 field(s)";
+          }
+          return `acted ${step.action} ${step.label || step.ref}`;
+        },
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          seenBodies.push(req.body);
+          turn++;
+          if (turn === 1) {
+            return openaiToolReply([
+              {
+                action: "fill",
+                effect: "none",
+                fields: [
+                  { ref: "2", text: "Q4" },
+                  { label: "Notes", value_name: "token" },
+                ],
+              },
+              { action: "click", ref: "1", effect: "none" },
+              { action: "click", label: "PDF", effect: "none" },
+            ], "b1");
+          }
+          return openaiToolReply([{ action: "done", summary: "exported", effect: "none" }], "b2");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(acted.length, 3);
+    assert.equal(acted[0].action, "fill");
+    assert.equal(acted[0].fields[1].resolvedText, "TOP_SECRET_999");
+    assert.equal(acted[2].label, "PDF");
+    // Round 2 used compact AX delta diff (eliding unchanged refs @1, @4..@5)
+    assert.match(seenBodies[1], /\(delta\)/);
+    assert.match(seenBodies[1], /Unchanged controls \(still valid\): @1, @4\.\.@5/);
+    assert.match(seenBodies[1], /New visible text: Exported/);
+
+    // 3. formatSurfaceDelta falls back to full formatSurface on window change
+    const fullFallback = formatSurfaceDelta(makeObs("WinA", items), makeObs("WinB", items), [], false);
+    assert.doesNotMatch(fullFallback, /\(delta\)/);
+    assert.match(fullFallback, /@1 \[Button\/CLICK\] "Export\.\.\."/);
+  });
+
+  test("Phase 4: mid-batch Live Eyes aborts remaining static-ref steps on unexpected modal, allows dynamic label", async () => {
+    const items = [
+      { ref: "1", role: "Button", label: "Open", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "Next", kind: "CLICK" },
+    ];
+    let pushEv = null;
+    const executed = [];
+    let turn = 0;
+    const res = await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Handle unexpected modal", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: {
+        observe: async () => makeObs("Main", items),
+        watchSig: async () => "sig",
+        subscribeWatch: async (cb) => {
+          pushEv = cb;
+          return () => { pushEv = null; };
+        },
+        act: async (step) => {
+          executed.push(step);
+          if (step.ref === "1") {
+            // Simulate an unexpected sheet appearing right after step 1
+            pushEv?.({ event: "ax-change", notification: "AXSheetCreated" });
+          }
+          return "ok";
+        },
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          turn++;
+          if (turn === 1) {
+            // Step 2 uses static ref @2 -> must be skipped when AXSheetCreated fires after step 1
+            return openaiToolReply([
+              { action: "click", ref: "1", effect: "none" },
+              { action: "click", ref: "2", effect: "none" },
+            ], "m1");
+          }
+          if (turn === 2) {
+            assert.match(req.body, /unexpected modal AXSheetCreated/);
+            // Step 2 uses dynamic label -> allowed to proceed into the newly opened sheet
+            return openaiToolReply([
+              { action: "click", ref: "1", effect: "none" },
+              { action: "click", label: "Sheet OK", effect: "none" },
+            ], "m2");
+          }
+          return openaiToolReply([{ action: "done", summary: "handled", effect: "none" }], "m3");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    // Round 1 ran only ref 1 (ref 2 skipped due to modal); Round 2 ran ref 1 AND dynamic label "Sheet OK"
+    assert.deepEqual(
+      executed.map((s) => s.ref || `label:${s.label}`),
+      ["1", "1", "label:Sheet OK"],
+    );
   });
 });

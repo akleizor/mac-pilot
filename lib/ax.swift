@@ -1135,7 +1135,8 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     guard let win = try window(root) else { try fail("\(args[0]) has no window") }
     try ocr(app, win)
   case ("click", 2):
-    let (app, _, els, win, it) = try resolve(args[0], args[1], kind: "CLICK", was: was)
+    let (app, d, els, win, it) = try resolve(args[0], args[1], kind: "CLICK", was: was)
+    updateServeCache(args[0], app, win, d, els)
     try press(app, win, els[Int(it.ref)! - 1])
     emit("clicked \(it.role) \"\(it.label)\"")
   case ("type", 1):
@@ -1145,7 +1146,8 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     else { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
     emit("typed into \(args[0])")
   case ("type", 2):
-    let (app, _, els, _, it) = try resolve(args[0], args[1], kind: "TYPE_TEXT", was: was)
+    let (app, d, els, win, it) = try resolve(args[0], args[1], kind: "TYPE_TEXT", was: was)
+    updateServeCache(args[0], app, win, d, els)
     let el = els[Int(it.ref)! - 1], text = stdinText()
     if front {
       try inFront(app) {
