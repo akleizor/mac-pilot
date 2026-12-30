@@ -30,7 +30,7 @@ machine's own notes.
 | `record FILE.mov` | Video of the window, even covered, in the background (`--seconds N`, default 30) |
 | `open` · `apps` | Launch in the background · list apps with a window |
 | `plan FILE` | A JSON plan: deterministic steps, checked postconditions, one bounded recovery |
-| `flow "GOAL"` | For runs with no agent watching: a decision model picks each step (2–4 s) |
+| `flow "GOAL"` | Inner hand-eye agent subprocess (`--effort low`, dynamic label batches, `AXObserver` live eyes, any LLM via `MAC_FLOW_*` / `--provider` + `--model`) |
 | `setup` | Build the driver, ask for Accessibility once, check the decision model |
 | `js [--url PART] CODE` | Browsers: run JavaScript in the front tab or the first tab whose URL has PART |
 | `tabs` | Browsers: every tab's title and URL |
@@ -55,11 +55,9 @@ $M shot --app TradingView /tmp/tv.png && $M drag --app TradingView --at 620,410 
   or `mac vnc`; none needs the room lit. Do not run `caffeinate -u`, `caffeinate -d`,
   `caffeinate -dimsu`, or another display-wake command. A sleeping physical display
   is not a blocker and needs no restoration when the work ends.
-- **Chain the whole task in one shell call**, checks included (`&&`). An agent
-  turn costs 10–30 s and an action 0.1–0.3 s: one chat message sent step by step
-  took 5 minutes, as one call about 10 s. You pick the steps yourself; `flow` is
-  for scripts with no agent, and a small model picking steps was slower (12.6 s vs
-  1.9 s) and chose wrong paths.
+- **Split Outer Brain vs Inner Hand-Eye (no micro-turns).**
+  - **1–2 known deterministic steps**: chain them in one shell call (`&&`), checks included (0 extra LLM calls; an outer turn costs 10–30 s while an action costs 0.1–0.3 s).
+  - **Multi-step, exploratory, cross-dialog, or visual/canvas UI work**: delegate the whole UI sub-goal in **one** call to `mac flow --app NAME "GOAL"` (pass `--value`/`--secret` for credentials so values stay local). `mac flow` runs as its own lightweight inner agent (`--effort low`, auto-escalating on stuck/zoom, decoupled via `MAC_FLOW_PROVIDER`/`MAC_FLOW_MODEL`/`MAC_FLOW_URL`/`MAC_FLOW_EFFORT`), keeping the outer high-effort agent's context clean and avoiding outer micro-turns.
 - **Look, then act.** A prompt may or may not come, with or without a password field:
   `dump` (or `wait TEXT`) and act on what is there, never on what you expect. A label
   you know may be missing takes `--wait 0`, so its absence costs nothing.
