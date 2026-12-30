@@ -1,11 +1,11 @@
 ---
-name: mac-pilot
+name: macpilot
 description: "Operate any macOS app in the background, the way a person would but without taking the user's pointer, keyboard focus or front window: read a window, click (left, right, double), drag, scroll, type, press keys and shortcuts, choose menus, screenshot one window, answer password and permission dialogs. Works on native apps and on Electron/Chromium apps (TradingView, Lark, VS Code, Discord, Chrome), on canvases through window-local points, and inside web pages in Chrome, Edge, Brave or Safari through JavaScript in any tab. Use instead of screenshot-driven computer use for anything on this Mac ('configure X in app Y', 'move the line on this chart', 'approve the admin password prompt'). Websites in the agent browser go through browser-ops; the iPhone through iphone-ops."
 ---
 
-# mac-pilot
+# macpilot
 
-`M=<this skill folder>/bin/mac`. Every command takes `--app NAME` (exact app name,
+`M=<this skill folder>/bin/macpilot`. Every command takes `--app NAME` (exact app name,
 bundle id, or pid); `$M apps` lists the apps that have a window. A system file picker
 (Open/Add in System Settings) is a separate process with no app entry: pass its pid,
 from `pgrep -f com.apple.appkit.xpc.openAndSavePanelService`. If this skill folder has a
@@ -30,7 +30,7 @@ machine's own notes.
 | `record FILE.mov` | Video of the window, even covered, in the background (`--seconds N`, default 30) |
 | `open` · `apps` | Launch in the background · list apps with a window |
 | `plan FILE` | A JSON plan: deterministic steps, checked postconditions, one bounded recovery |
-| `flow "GOAL"` | Inner hand-eye agent subprocess (`--effort low`, dynamic label batches, `AXObserver` live eyes, any LLM via `MAC_FLOW_*` / `--provider` + `--model`) |
+| `flow "GOAL"` | Inner hand-eye agent subprocess (`--effort low`, dynamic label batches, `AXObserver` live eyes, any LLM via `MACPILOT_FLOW_*` / `--provider` + `--model`) |
 | `setup` | Build the driver, ask for Accessibility once, check the decision model |
 | `js [--url PART] CODE` | Browsers: run JavaScript in the front tab or the first tab whose URL has PART |
 | `tabs` | Browsers: every tab's title and URL |
@@ -47,19 +47,19 @@ $M shot --app TradingView /tmp/tv.png && $M drag --app TradingView --at 620,410 
   windows: the pointer, keyboard focus and front app stay put. Do not activate,
   raise or `open -a` an app, do not send keys through System Events (they land in
   whatever is in front), and do not use screenshot-and-click computer use on an
-  app `mac` can reach. Bring an app forward only when the user asks, or with
+  app `macpilot` can reach. Bring an app forward only when the user asks, or with
   `--front` when nobody is using the Mac (below). (A menu item
   that opens a window can still bring its app forward: Finder "New Finder Window" did.)
 - **Never wake or hold the physical display.** Agent work uses the existing
   BetterDisplay virtual display `MacBookScreen`, ordinary background Accessibility,
-  or `mac vnc`; none needs the room lit. Do not run `caffeinate -u`, `caffeinate -d`,
+  or `macpilot vnc`; none needs the room lit. Do not run `caffeinate -u`, `caffeinate -d`,
   `caffeinate -dimsu`, or another display-wake command. A sleeping physical display
   is not a blocker and needs no restoration when the work ends.
 - **Split Outer Brain vs Inner Hand-Eye (no micro-turns).**
   - **1–2 known deterministic steps**: chain them in one shell call (`&&`), checks included (0 extra LLM calls; an outer turn costs 10–30 s while an action costs 0.1–0.3 s).
-  - **Multi-step, exploratory, cross-dialog, or visual/canvas UI work**: delegate the whole UI sub-goal in **one** call to `mac flow --app NAME "GOAL"` (pass `--value`/`--secret` for credentials so values stay local). `mac flow` runs as its own lightweight inner agent (`--effort low`, auto-escalating on stuck/zoom), keeping the outer high-effort agent's context clean and avoiding outer micro-turns. Run `mac flow --help` for full options; configure its model independently via:
-    - Provider API: `MAC_FLOW_PROVIDER=<anthropic|gemini|deepseek|openai|openrouter> MAC_FLOW_MODEL=<id>` (+ provider key or `MAC_FLOW_API_KEY`)
-    - Gateway / Ollama: `MAC_FLOW_URL=<base-url> MAC_FLOW_MODEL=<id>` (+ optional `MAC_FLOW_API_KEY`), or pass `--provider`/`--url`/`--model`/`--effort` inline.
+  - **Multi-step, exploratory, cross-dialog, or visual/canvas UI work**: delegate the whole UI sub-goal in **one** call to `macpilot flow --app NAME "GOAL"` (pass `--value`/`--secret` for credentials so values stay local). `macpilot flow` runs as its own lightweight inner agent (`--effort low`, auto-escalating on stuck/zoom), keeping the outer high-effort agent's context clean and avoiding outer micro-turns. Run `macpilot flow --help` for full options; configure its model independently via:
+    - Provider API: `MACPILOT_FLOW_PROVIDER=<anthropic|gemini|deepseek|openai|openrouter> MACPILOT_FLOW_MODEL=<id>` (+ provider key or `MACPILOT_FLOW_API_KEY`)
+    - Gateway / Ollama: `MACPILOT_FLOW_URL=<base-url> MACPILOT_FLOW_MODEL=<id>` (+ optional `MACPILOT_FLOW_API_KEY`), or pass `--provider`/`--url`/`--model`/`--effort` inline.
 - **Look, then act.** A prompt may or may not come, with or without a password field:
   `dump` (or `wait TEXT`) and act on what is there, never on what you expect. A label
   you know may be missing takes `--wait 0`, so its absence costs nothing.
@@ -72,7 +72,7 @@ $M shot --app TradingView /tmp/tv.png && $M drag --app TradingView --at 620,410 
   30 s if its holder died); reads never wait. `--front` and `type --keys` also take
   turns on the screen's one front, so two agents never type into each other's app.
 - **Refs are yours alone.** `@N` is checked against your own last dump, kept per
-  agent session (`MAC_SESSION`, else the agent's session id), so two agents on one
+  agent session (`MACPILOT_SESSION`, else the agent's session id), so two agents on one
   app never read each other's numbering.
 - **Verify every step** from a fresh `dump` (a field value, a row status, the
   window title) or a `shot`. Never trust an exit status: a "clicked" with no
@@ -150,7 +150,7 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
   slot, or it is refused. Same-label controls (a "Cancel" on every row) follow row
   order: before a confirming click, check the `@N` sits on the row you mean.
 - **Chromium and Electron apps** ignore AX presses and drop keys unless active.
-  `mac` detects them (and any control inside a web area), clicks the control's
+  `macpilot` detects them (and any control inside a web area), clicks the control's
   centre through SkyLight, marking the app active without raising it, sends keys
   the same way and presses the menu item a cmd shortcut is bound to. It switches on
   the app's page accessibility, so a covered window still reads and types, and it
@@ -171,7 +171,7 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
   4. `dump` is empty (WeChat 4.x, CEF apps such as Futu): `ocr` reads text with points
      (the first run loads the model, about 20 s), and input needs `--front`. An Electron
      app's tree can come a few seconds late: dump again before you fall back.
-  5. No window at all (menu-bar apps) or nothing readable: use what `mac` prints under
+  5. No window at all (menu-bar apps) or nothing readable: use what `macpilot` prints under
      `other ways in`: the app's AppleScript dictionary, URL schemes or bundled CLI, or the
      app's own scripting (Blender's Python).
   WeChat-like apps ignore background clicks and keys: use `--front`, or activate the app
@@ -180,7 +180,7 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
 - **Text-only lists** (a chat list) have no buttons. Use the app's own search
   (`key cmd+k`), type, `key return`, then verify, e.g. by the input field's label.
 - **Launching.** Most apps take the front when their first window opens, `open -g`
-  or not; `mac open` watches for 1.5 s and hands it straight back. Prefer apps that
+  or not; `macpilot open` watches for 1.5 s and hands it straight back. Prefer apps that
   are already running.
 
 ## Dialogs and the system
@@ -204,7 +204,7 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
   keys or a real click (the pointer goes back afterwards), then hands the front
   back. It takes the session's front for about a second, so use it only when nobody is
   at the Mac. A sleeping physical display stays asleep: work on BetterDisplay
-  `MacBookScreen`, or use `mac vnc` for a session that ignores background input. Type
+  `MacBookScreen`, or use `macpilot vnc` for a session that ignores background input. Type
   and submit in one call (`--submit`
   presses Return in the same front session; a separate `key` call loses the
   field). A secure field shows no value in `dump` either way: check the result,
@@ -227,11 +227,11 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
 - **Privacy switches** in System Settings (Privacy & Security → Automation and
   the like) do not flip from an accessibility press: macOS guards them. Answer
   the permission prompt when it appears instead.
-- **Accessibility lost** (after a reboot or a new interpreter: every `mac` action
-  fails, Hammerspoon too). Never hand this to the user. `mac vnc` drives the Mac
+- **Accessibility lost** (after a reboot or a new interpreter: every `macpilot` action
+  fails, Hammerspoon too). Never hand this to the user. `macpilot vnc` drives the Mac
   through its own Screen Sharing, which needs no Accessibility, so it can switch the
   grant back on in Privacy & Security. It is the way in for the locked screen too —
-  any case where `mac` can read but refuses to press is a VNC case, not a reason to
+  any case where `macpilot` can read but refuses to press is a VNC case, not a reason to
   stop and report. Steps run in order on one connection, in
   desktop pixels (`shot` the whole desktop first, at shrink 4, to find them):
   ```bash
@@ -247,17 +247,17 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
   locked   # true = input needs VNC; absent or false = unlocked
   ```
   - **Display asleep, unlocked.** `dump`, `click`, `type`, `shot` work. Real HID
-    (`--front`, macOS password sheets) uses BetterDisplay `MacBookScreen` or `mac vnc`,
+    (`--front`, macOS password sheets) uses BetterDisplay `MacBookScreen` or `macpilot vnc`,
     never a physical-display wake. A `shot` of a sleeping-but-unlocked session still
     shows the windows.
-  - **Locked.** Reads work, no press does; unlock over `mac vnc` (next bullet).
+  - **Locked.** Reads work, no press does; unlock over `macpilot vnc` (next bullet).
     A `shot` showing a desktop with no menu bar is the wallpaper, i.e. locked.
   - **While the work runs**, if the Mac itself must stay awake, hold `caffeinate -ims &`
     and kill that exact PID when done. These flags never wake or hold the display;
     they do not replace the BetterDisplay virtual display or VNC for GUI input.
-- **Locked screen.** Apps keep running and `mac` still reads them (`dump` says
+- **Locked screen.** Apps keep running and `macpilot` still reads them (`dump` says
   so); mouse input and `shot` refuse, since the window has no frame. Unlock it
-  through `mac vnc`, not through `loginwindow`: on macOS 27 the lock sheet has no
+  through `macpilot vnc`, not through `loginwindow`: on macOS 27 the lock sheet has no
   window for AX to type into (`key --app loginwindow return` echoing to nothing,
   `type "Enter Password"` refused — 2026-11-26), while Screen Sharing keys reach
   it. Confirm the lock first so the password can never land in an app, and
@@ -269,7 +269,7 @@ echo 'document.querySelector("#q").value="x"; document.forms[0].submit()' | $M j
     key space wait 800 type --secret PW wait 400 key return wait 2500
   locked   # false means the desktop is usable again
   ```
-  `mac vnc` says on stderr when the session is locked, because a `shot` taken
+  `macpilot vnc` says on stderr when the session is locked, because a `shot` taken
   then is the wallpaper, not the desktop — a desktop with no windows and no
   menu bar is that picture, never a broken Mac.
 - **Permissions follow the responsible process**, not your terminal: a tmux
@@ -333,11 +333,11 @@ and verify timings, recovery count, the final window and each check.
 ## How it works
 
 A small Swift driver, `lib/ax.swift`, does the Accessibility work. The Homebrew
-install ships it prebuilt as `lib/mac-ax`; a source checkout builds it with
-`swiftc` on first use (and again whenever the source changes) into `~/.cache/mac`. Each call is one short process that reads the window fresh, so
+install ships it prebuilt as `lib/macpilot-ax`; a source checkout builds it with
+`swiftc` on first use (and again whenever the source changes) into `~/.cache/macpilot`. Each call is one short process that reads the window fresh, so
 nothing is kept between calls; `@N` refs are checked against the label and role
 the last `dump` saw. The Accessibility permission belongs to the app that runs
-`mac` (the terminal or agent app); `setup` asks for it once.
+`macpilot` (the terminal or agent app); `setup` asks for it once.
 
 `flow` supports two engines:
 - **Vision+AX batch agent (`lib/agent.mjs`, default for any LLM):** takes 1–8 ordered
@@ -345,10 +345,10 @@ the last `dump` saw. The Accessibility permission belongs to the app that runs
   `zoom`, `look`, `done`, `blocked`), mixing AX/web `@N` refs with 0–1000 window
   coordinates. Works with any OpenAI-compatible endpoint (`--provider openai|gemini|deepseek|openrouter`,
   or `DECISION_URL` / `--url` for a gateway or Ollama) and native Anthropic Messages
-  (`--provider anthropic`); always pass `--model` (or `MAC_MODEL` / `DECISION_MODEL`).
+  (`--provider anthropic`); always pass `--model` (or `MACPILOT_MODEL` / `DECISION_MODEL`).
   `--vision auto` (default) attaches a background window `shot` when the AX tree is
   empty or on `look`/`zoom`; `--vision always` attaches every round; `--vision never`
-  runs text-only AX. Uses a persistent `mac-ax serve` pipe (`lib/daemon.mjs`) instead of
+  runs text-only AX. Uses a persistent `macpilot-ax serve` pipe (`lib/daemon.mjs`) instead of
   spawning a driver per call, streams SSE tool-call deltas (`lib/stream.mjs`) to pipeline
   safe steps as each step closes (`--no-stream` disables), and runs a parallel structural
   surface watcher that aborts stale inference if the window drifts externally (`--no-watch`
