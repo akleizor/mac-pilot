@@ -135,11 +135,23 @@ func elementIdentity(_ el: AXUIElement, _ a: [String: AnyObject]) -> (role: Stri
   return (String((sub.isEmpty ? role : sub).dropFirst(2)), label.isEmpty ? "(unlabeled field)" : label, kind, enabled, sub)
 }
 
+let SERVE_CACHE_TTL: TimeInterval = 5.0
+
+func updateServeCache(_ appKey: String, _ app: NSRunningApplication, _ win: AXUIElement, _ d: Dump, _ els: [AXUIElement]) {
+  guard serveOut != nil else { return }
+  serveCache = ServeCache(appKey: appKey, app: app, win: win, items: d.items, els: els, time: Date())
+}
+
+func freshServeCache(_ appKey: String) -> ServeCache? {
+  guard serveOut != nil, let c = serveCache, c.appKey == appKey,
+        Date().timeIntervalSince(c.time) < SERVE_CACHE_TTL else { return nil }
+  return c
+}
+
 // cachedActTarget resolves a ref from the latest serve dump in ~0.2ms by live-verifying the
 // cached AXUIElement's role and label, falling back to full read() on any mismatch or expiry.
 func cachedActTarget(_ appKey: String, _ refStr: String, was: (String, String)) -> (NSRunningApplication, AXUIElement, AXUIElement)? {
-  guard serveOut != nil, let c = serveCache, c.appKey == appKey,
-        Date().timeIntervalSince(c.time) < 5.0,
+  guard let c = freshServeCache(appKey),
         let n = Int(refStr), n >= 1, n <= c.items.count,
         c.items[n - 1].label == was.0, c.items[n - 1].role == was.1 else { return nil }
   let el = c.els[n - 1]
@@ -1043,9 +1055,7 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     emit(String(a.processIdentifier))
   case ("dump", 1):
     var (app, d, els, win) = try read(args[0])
-    if serveOut != nil {
-      serveCache = ServeCache(appKey: args[0], app: app, win: win, items: d.items, els: els, time: Date())
-    }
+    updateServeCache(args[0], app, win, d, els)
     let others = ((attr(AXUIElementCreateApplication(app.processIdentifier), "AXWindows") as? [AXUIElement]) ?? [])
       .filter { !CFEqual($0, win) }.map { clean(attr($0, "AXTitle")) }.filter { !$0.isEmpty }
     if !others.isEmpty { d.others = others }
@@ -1106,8 +1116,7 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     try shot(app, win, args[1])
   case ("frame", 1):
     let win: AXUIElement
-    if serveOut != nil, let c = serveCache, c.appKey == args[0],
-       Date().timeIntervalSince(c.time) < 5.0, windowID(c.win) != nil {
+    if let c = freshServeCache(args[0]), windowID(c.win) != nil {
       win = c.win
     } else {
       let (_, root) = try appRoot(args[0])
@@ -1163,9 +1172,7 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
       (app, win, el) = hit
     } else {
       let (a, d, els, w) = try read(args[0])
-      if serveOut != nil {
-        serveCache = ServeCache(appKey: args[0], app: a, win: w, items: d.items, els: els, time: Date())
-      }
+      updateServeCache(args[0], a, w, d, els)
       guard let n = Int(args[1]), n >= 1, n <= d.items.count, let (label, role) = was,
             d.items[n - 1].label == label, d.items[n - 1].role == role
       else { try fail("stale ref \(args[1])") }
@@ -1223,7 +1230,6 @@ func stopServeWatch() {
 
 func emitServeEvent(_ notif: String) {
   guard serveWatchObserver != nil else { return }
-  serveCache = nil
   serveWatchWork?.cancel()
   let appName = serveWatchApp
   let work = DispatchWorkItem {
