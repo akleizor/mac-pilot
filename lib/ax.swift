@@ -28,6 +28,15 @@ struct Dump: Codable { var app: String, window: String, items: [Item], context: 
 struct AxFailure: Error { let msg: String }
 var serveOut: [String]? = nil
 var serveStdin: String? = nil
+struct ServeCache {
+  let appKey: String
+  let app: NSRunningApplication
+  let win: AXUIElement
+  let items: [Item]
+  let els: [AXUIElement]
+  let time: Date
+}
+var serveCache: ServeCache? = nil
 func emit(_ s: String) { if serveOut != nil { serveOut!.append(s) } else { print(s) } }
 func fail(_ msg: String) throws -> Never { throw AxFailure(msg: msg) }
 
@@ -113,6 +122,36 @@ func windows(_ root: AXUIElement) throws -> [AXUIElement] {
   return [first] + ((attr(root, "AXWindows") as? [AXUIElement]) ?? []).filter { !CFEqual($0, first) }
 }
 
+// elementIdentity extracts (role, label, kind, enabled, subrole) matching read()'s naming rules.
+func elementIdentity(_ el: AXUIElement, _ a: [String: AnyObject]) -> (role: String, label: String, kind: String, enabled: Bool, sub: String)? {
+  let role = clean(a["AXRole"])
+  let enabled = (a["AXEnabled"] as? Bool) != false
+  let sub = clean(a["AXSubrole"])
+  guard let kind = KIND[role], enabled || sub == "AXSecureTextField" else { return nil }
+  var label = clean(a["AXTitle"]).isEmpty ? clean(a["AXDescription"]) : clean(a["AXTitle"])
+  if kind == "TYPE_TEXT", label.isEmpty { label = clean(a["AXPlaceholderValue"]) }
+  if label.isEmpty { label = innerText(el, 0) }
+  guard !label.isEmpty || kind == "TYPE_TEXT" else { return nil }
+  return (String((sub.isEmpty ? role : sub).dropFirst(2)), label.isEmpty ? "(unlabeled field)" : label, kind, enabled, sub)
+}
+
+// cachedActTarget resolves a ref from the latest serve dump in ~0.2ms by live-verifying the
+// cached AXUIElement's role and label, falling back to full read() on any mismatch or expiry.
+func cachedActTarget(_ appKey: String, _ refStr: String, was: (String, String)) -> (NSRunningApplication, AXUIElement, AXUIElement)? {
+  guard serveOut != nil, let c = serveCache, c.appKey == appKey,
+        Date().timeIntervalSince(c.time) < 5.0,
+        let n = Int(refStr), n >= 1, n <= c.items.count,
+        c.items[n - 1].label == was.0, c.items[n - 1].role == was.1 else { return nil }
+  let el = c.els[n - 1]
+  guard attr(c.win, "AXRole") != nil else { serveCache = nil; return nil }
+  let a = attrs(el)
+  guard let id = elementIdentity(el, a), id.label == was.0, id.role == was.1 else {
+    serveCache = nil
+    return nil
+  }
+  return (c.app, c.win, el)
+}
+
 func read(_ name: String, window pick: AXUIElement? = nil) throws -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement) {
   let (app, root) = try appRoot(name)
   guard let win = try pick ?? window(root) else { try fail("\(app.localizedName ?? name) has no window") }
@@ -132,26 +171,18 @@ func read(_ name: String, window pick: AXUIElement? = nil) throws -> (NSRunningA
       let t = clean(a["AXValue"])
       if !t.isEmpty { context.append(t) }
     }
-    let enabled = (a["AXEnabled"] as? Bool) != false
     // a disabled password field stays listed: 1Password's lock screen shows one while Touch ID waits
-    if let kind = KIND[role], enabled || clean(a["AXSubrole"]) == "AXSecureTextField" {
-      var label = clean(a["AXTitle"]).isEmpty ? clean(a["AXDescription"]) : clean(a["AXTitle"])
-      if kind == "TYPE_TEXT", label.isEmpty { label = clean(a["AXPlaceholderValue"]) }
-      if label.isEmpty { label = innerText(el, 0) }
-      if !label.isEmpty || kind == "TYPE_TEXT" {
-        els.append(el)
-        let sub = clean(a["AXSubrole"])
-        var it = Item(ref: String(els.count), role: String((sub.isEmpty ? role : sub).dropFirst(2)),
-                      label: label.isEmpty ? "(unlabeled field)" : label, kind: kind)
-        let value = clean(a["AXValue"])
-        // a password field's value is never printed: dumps land in agent transcripts
-        if kind == "TYPE_TEXT", !value.isEmpty { it.value = sub == "AXSecureTextField" ? "(filled)" : String(value.prefix(80)) }
-        if !enabled { it.state = "disabled" }
-        if role == "AXCheckBox" { it.state = (a["AXValue"] as? NSNumber)?.intValue == 1 ? "on" : "off" }
-        if (a["AXSelected"] as? Bool) == true { it.selected = true }
-        items.append(it)
-        if role == "AXRow" || role == "AXButton" { return } // a row's children repeat its label
-      }
+    if let id = elementIdentity(el, a) {
+      els.append(el)
+      var it = Item(ref: String(els.count), role: id.role, label: id.label, kind: id.kind)
+      let value = clean(a["AXValue"])
+      // a password field's value is never printed: dumps land in agent transcripts
+      if id.kind == "TYPE_TEXT", !value.isEmpty { it.value = id.sub == "AXSecureTextField" ? "(filled)" : String(value.prefix(80)) }
+      if !id.enabled { it.state = "disabled" }
+      if role == "AXCheckBox" { it.state = (a["AXValue"] as? NSNumber)?.intValue == 1 ? "on" : "off" }
+      if (a["AXSelected"] as? Bool) == true { it.selected = true }
+      items.append(it)
+      if role == "AXRow" || role == "AXButton" { return } // a row's children repeat its label
     }
     for c in (a["AXChildren"] as? [AXUIElement]) ?? [] { walk(c, depth + 1) }
   }
@@ -638,18 +669,110 @@ func shortcut(_ app: NSRunningApplication, _ combo: String) -> Bool {
 }
 
 // shot captures one window's backing store, even covered or on another Desktop (needs Screen Recording).
-func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) throws {
+func captureWindowImage(_ win: AXUIElement) throws -> CGImage {
   if screenLocked() { try fail("the screen is locked: screenshots cannot work") }
   guard var wid = windowID(win), let slConnection, let slCapture else { try fail("window capture is unavailable") }
-  guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0
+  guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0,
+        let raw = CFArrayGetValueAtIndex(arr, 0)
   else { try fail("capture returned nothing: grant Screen Recording to the app running mac") }
-  let img = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CGImage.self)
+  return Unmanaged<CGImage>.fromOpaque(raw).takeUnretainedValue()
+}
+
+func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) throws {
+  let img = try captureWindowImage(win)
   guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)
   else { try fail("cannot write \(path)") }
   CGImageDestinationAddImage(dest, img, nil)
   guard CGImageDestinationFinalize(dest) else { try fail("cannot write \(path)") }
   let w = frame(win)?.size ?? .zero
   emit("saved \(img.width)x\(img.height) \(path) (window \(Int(w.width))x\(Int(w.height)) points)")
+}
+
+struct FrameThumb: Encodable { let width: Int; let height: Int; let rgbaBase64: String }
+struct FrameRegion: Encodable { let x: Double; let y: Double; let w: Double; let h: Double }
+struct FrameOut: Encodable {
+  let winW: Int; let winH: Int; let width: Int; let height: Int
+  let mediaType: String; let base64: String; let thumb: FrameThumb
+  var region: FrameRegion? = nil
+}
+
+func scaleDims(_ w: Int, _ h: Int, maxEdge: Int) -> (Int, Int) {
+  let longest = max(w, h)
+  if longest <= maxEdge || maxEdge <= 0 { return (w, h) }
+  let s = Double(maxEdge) / Double(longest)
+  return (max(1, Int((Double(w) * s).rounded())), max(1, Int((Double(h) * s).rounded())))
+}
+
+func renderThumbRGBA(_ img: CGImage, maxEdge: Int) throws -> FrameThumb {
+  let (tw, th) = scaleDims(img.width, img.height, maxEdge: maxEdge)
+  var bytes = Data(count: tw * th * 4)
+  let ok = bytes.withUnsafeMutableBytes { ptr -> Bool in
+    guard let base = ptr.baseAddress,
+          let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: base, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: tw * 4,
+                              space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+    ctx.interpolationQuality = .medium
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: tw, height: th))
+    return true
+  }
+  guard ok else { try fail("cannot render frame thumbnail") }
+  return FrameThumb(width: tw, height: th, rgbaBase64: bytes.base64EncodedString())
+}
+
+func encodeJpeg(_ img: CGImage, maxEdge: Int, quality: Double) throws -> (width: Int, height: Int, base64: String) {
+  let (ow, oh) = scaleDims(img.width, img.height, maxEdge: maxEdge)
+  let outImg: CGImage
+  if ow == img.width && oh == img.height {
+    outImg = img
+  } else {
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: nil, width: ow, height: oh, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+      try fail("cannot resize frame")
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: ow, height: oh))
+    guard let scaled = ctx.makeImage() else { try fail("cannot build scaled frame") }
+    outImg = scaled
+  }
+  let buf = NSMutableData()
+  guard let dest = CGImageDestinationCreateWithData(buf as CFMutableData, "public.jpeg" as CFString, 1, nil)
+  else { try fail("cannot encode jpeg") }
+  let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: max(0.2, min(1.0, quality))]
+  CGImageDestinationAddImage(dest, outImg, props as CFDictionary)
+  guard CGImageDestinationFinalize(dest) else { try fail("cannot finalize jpeg") }
+  return (outImg.width, outImg.height, (buf as Data).base64EncodedString())
+}
+
+// frame captures one window directly in memory: optional Retina crop + CoreGraphics downscale +
+// JPEG base64 + small full-window RGBA thumb for local pixel-diff checks (zero disk I/O).
+func captureFrame(_ win: AXUIElement, maxEdge: Int, quality: Double, thumbEdge: Int, crop: (Int, Int, Int, Int)?) throws {
+  let fullImg = try captureWindowImage(win)
+  let thumb = try renderThumbRGBA(fullImg, maxEdge: thumbEdge)
+  var target = fullImg
+  var region: FrameRegion? = nil
+  if let (bx, by, bw, bh) = crop {
+    let fw = fullImg.width, fh = fullImg.height
+    let px = min(fw - 1, max(0, (bx * fw) / 1000))
+    let py = min(fh - 1, max(0, (by * fh) / 1000))
+    let pw = min(fw - px, max(1, Int(ceil(Double(bw * fw) / 1000.0))))
+    let ph = min(fh - py, max(1, Int(ceil(Double(bh * fh) / 1000.0))))
+    guard let cropped = fullImg.cropping(to: CGRect(x: px, y: py, width: pw, height: ph)) else {
+      try fail("cannot crop frame region")
+    }
+    target = cropped
+    region = FrameRegion(
+      x: Double(px) * 1000.0 / Double(fw),
+      y: Double(py) * 1000.0 / Double(fh),
+      w: Double(pw) * 1000.0 / Double(fw),
+      h: Double(ph) * 1000.0 / Double(fh)
+    )
+  }
+  let enc = try encodeJpeg(target, maxEdge: maxEdge, quality: quality)
+  let wf = frame(win)?.size ?? CGSize(width: fullImg.width, height: fullImg.height)
+  let out = FrameOut(winW: Int(wf.width), winH: Int(wf.height), width: enc.width, height: enc.height,
+                     mediaType: "image/jpeg", base64: enc.base64, thumb: thumb, region: region)
+  emit(String(data: try JSONEncoder().encode(out), encoding: .utf8)!)
 }
 
 // ocr reads apps with no AX tree (WeChat 4.x): it captures the app's on-screen windows,
@@ -874,6 +997,15 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
   }
   let at = try pt(take("--at")), to = try pt(take("--to"))
   let lines = take("--lines").flatMap { Int32($0[0]) } ?? 5
+  let maxEdge = take("--max").flatMap { Int($0[0]) } ?? 1440
+  let quality = take("--quality").flatMap { Double($0[0]) } ?? 0.80
+  let thumbEdge = take("--thumb").flatMap { Int($0[0]) } ?? 320
+  let cropBox: (Int, Int, Int, Int)? = try {
+    guard let v = take("--crop") else { return nil }
+    let n = v[0].split(separator: ",").compactMap { Int($0) }
+    if n.count != 4 { try fail("\(v[0]) is not X,Y,W,H") }
+    return (n[0], n[1], n[2], n[3])
+  }()
   let right = args.contains("--right"), double = args.contains("--double")
   let front = args.contains("--front") // real input with the app in front: see inFront
   let submit = args.contains("--submit") // type --front: press Return after the text
@@ -910,7 +1042,10 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     guard let a = findApp(args[0]) else { try fail("no running app named \(args[0])") }
     emit(String(a.processIdentifier))
   case ("dump", 1):
-    var (app, d, _, win) = try read(args[0])
+    var (app, d, els, win) = try read(args[0])
+    if serveOut != nil {
+      serveCache = ServeCache(appKey: args[0], app: app, win: win, items: d.items, els: els, time: Date())
+    }
     let others = ((attr(AXUIElementCreateApplication(app.processIdentifier), "AXWindows") as? [AXUIElement]) ?? [])
       .filter { !CFEqual($0, win) }.map { clean(attr($0, "AXTitle")) }.filter { !$0.isEmpty }
     if !others.isEmpty { d.others = others }
@@ -969,6 +1104,23 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     let (app, root) = try appRoot(args[0])
     guard let win = try window(root) else { try fail("\(args[0]) has no window") }
     try shot(app, win, args[1])
+  case ("frame", 1):
+    let win: AXUIElement
+    if serveOut != nil, let c = serveCache, c.appKey == args[0],
+       Date().timeIntervalSince(c.time) < 5.0, windowID(c.win) != nil {
+      win = c.win
+    } else {
+      let (_, root) = try appRoot(args[0])
+      guard let w = try window(root) else { try fail("\(args[0]) has no window") }
+      win = w
+    }
+    try captureFrame(win, maxEdge: maxEdge, quality: quality, thumbEdge: thumbEdge, crop: cropBox)
+  case ("watch-start", 1):
+    try startServeWatch(args[0])
+    emit("watching")
+  case ("watch-stop", 0):
+    stopServeWatch()
+    emit("stopped")
   case ("ocr", 1):
     let (app, root) = try appRoot(args[0])
     guard let win = try window(root) else { try fail("\(args[0]) has no window") }
@@ -1001,15 +1153,28 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     } else if !setValue(el, text) { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
     emit("typed into \(it.role) \"\(it.label)\"")
   case ("act", 3):
-    let (app, d, els, win) = try read(args[0])
-    if args[2] == "PRESS_ENTER" { try toApp(app) { _ = keyStroke("return", pid: app.processIdentifier) }; emit("ok"); return }
-    guard let n = Int(args[1]), n >= 1, n <= d.items.count, let (label, role) = was,
-          d.items[n - 1].label == label, d.items[n - 1].role == role
-    else { try fail("stale ref \(args[1])") }
+    if args[2] == "PRESS_ENTER" {
+      let (app, _) = try appRoot(args[0])
+      try toApp(app) { _ = keyStroke("return", pid: app.processIdentifier) }
+      emit("ok"); return
+    }
+    let app: NSRunningApplication, win: AXUIElement, el: AXUIElement
+    if let was, let hit = cachedActTarget(args[0], args[1], was: was) {
+      (app, win, el) = hit
+    } else {
+      let (a, d, els, w) = try read(args[0])
+      if serveOut != nil {
+        serveCache = ServeCache(appKey: args[0], app: a, win: w, items: d.items, els: els, time: Date())
+      }
+      guard let n = Int(args[1]), n >= 1, n <= d.items.count, let (label, role) = was,
+            d.items[n - 1].label == label, d.items[n - 1].role == role
+      else { try fail("stale ref \(args[1])") }
+      (app, win, el) = (a, w, els[n - 1])
+    }
     if args[2] == "TYPE_TEXT" {
       let text = stdinText()
-      if !setValue(els[n - 1], text) { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
-    } else { try press(app, win, els[n - 1]) }
+      if !setValue(el, text) { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
+    } else { try press(app, win, el) }
     emit("ok")
   case ("key", 2):
     let (app, _) = try appRoot(args[0])
@@ -1026,34 +1191,120 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
 
 struct ServeReq: Decodable { let id: Int; let args: [String]; let stdin: String? }
 struct ServeRes: Encodable { let id: Int; let ok: Bool; let out: String?; let err: String? }
+struct ServeEvent: Encodable { let event: String; let app: String; let notification: String }
+
+let WATCH_NOTIFICATIONS: [String] = [
+  kAXWindowCreatedNotification,
+  kAXUIElementDestroyedNotification,
+  kAXTitleChangedNotification,
+  kAXFocusedWindowChangedNotification,
+  kAXMainWindowChangedNotification,
+  kAXSheetCreatedNotification,
+  kAXDrawerCreatedNotification,
+  kAXLayoutChangedNotification,
+  kAXSelectedRowsChangedNotification,
+]
+
+var serveWatchObserver: AXObserver? = nil
+var serveWatchSource: CFRunLoopSource? = nil
+var serveWatchApp: String = ""
+var serveWatchWork: DispatchWorkItem? = nil
+
+func stopServeWatch() {
+  serveWatchWork?.cancel()
+  serveWatchWork = nil
+  if let src = serveWatchSource {
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+    serveWatchSource = nil
+  }
+  serveWatchObserver = nil
+  serveWatchApp = ""
+}
+
+func emitServeEvent(_ notif: String) {
+  guard serveWatchObserver != nil else { return }
+  serveCache = nil
+  serveWatchWork?.cancel()
+  let appName = serveWatchApp
+  let work = DispatchWorkItem {
+    guard serveWatchObserver != nil else { return }
+    let ev = ServeEvent(event: "ax-change", app: appName, notification: notif)
+    if let json = try? JSONEncoder().encode(ev), let s = String(data: json, encoding: .utf8) {
+      print(s); fflush(stdout)
+    }
+  }
+  serveWatchWork = work
+  DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: work)
+}
+
+func startServeWatch(_ appName: String) throws {
+  stopServeWatch()
+  guard let app = findApp(appName) else { try fail("no running app named \(appName)") }
+  var obs: AXObserver?
+  let err = AXObserverCreate(app.processIdentifier, { _, _, notif, _ in
+    emitServeEvent(notif as String)
+  }, &obs)
+  guard err == .success, let observer = obs else {
+    try fail("cannot create AXObserver for \(appName) (\(err.rawValue))")
+  }
+  let root = AXUIElementCreateApplication(app.processIdentifier)
+  var registered = 0
+  for n in WATCH_NOTIFICATIONS {
+    if AXObserverAddNotification(observer, root, n as CFString, nil) == .success {
+      registered += 1
+    }
+  }
+  guard registered > 0 else {
+    try fail("no AXObserver notifications supported for \(appName)")
+  }
+  let src = AXObserverGetRunLoopSource(observer)
+  CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+  serveWatchObserver = observer
+  serveWatchSource = src
+  serveWatchApp = appName
+}
+
+func handleServeLine(_ line: String, enc: JSONEncoder, dec: JSONDecoder) {
+  let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty { return }
+  var reqId = 0
+  let res: ServeRes
+  do {
+    guard let data = trimmed.data(using: .utf8) else { throw AxFailure(msg: "invalid utf-8") }
+    let req = try dec.decode(ServeReq.self, from: data)
+    reqId = req.id
+    guard let cmd = req.args.first else { throw AxFailure(msg: "missing command") }
+    serveOut = []
+    serveStdin = req.stdin ?? ""
+    try dispatch(cmd, Array(req.args.dropFirst()))
+    res = ServeRes(id: reqId, ok: true, out: (serveOut ?? []).joined(separator: "\n"), err: nil)
+  } catch let e as AxFailure {
+    res = ServeRes(id: reqId, ok: false, out: nil, err: e.msg)
+  } catch {
+    res = ServeRes(id: reqId, ok: false, out: nil, err: error.localizedDescription)
+  }
+  serveOut = nil; serveStdin = nil
+  if let json = try? enc.encode(res), let s = String(data: json, encoding: .utf8) {
+    print(s); fflush(stdout)
+  }
+}
 
 func runServe() -> Never {
   setvbuf(stdout, nil, _IOLBF, 0)
   let enc = JSONEncoder(), dec = JSONDecoder()
-  while let line = readLine() {
-    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { continue }
-    var reqId = 0
-    let res: ServeRes
-    do {
-      guard let data = trimmed.data(using: .utf8) else { throw AxFailure(msg: "invalid utf-8") }
-      let req = try dec.decode(ServeReq.self, from: data)
-      reqId = req.id
-      guard let cmd = req.args.first else { throw AxFailure(msg: "missing command") }
-      serveOut = []
-      serveStdin = req.stdin ?? ""
-      try dispatch(cmd, Array(req.args.dropFirst()))
-      res = ServeRes(id: reqId, ok: true, out: (serveOut ?? []).joined(separator: "\n"), err: nil)
-    } catch let e as AxFailure {
-      res = ServeRes(id: reqId, ok: false, out: nil, err: e.msg)
-    } catch {
-      res = ServeRes(id: reqId, ok: false, out: nil, err: error.localizedDescription)
+  RunLoop.main.add(NSMachPort(), forMode: .default)
+  DispatchQueue(label: "mac-ax.stdin").async {
+    while let line = readLine() {
+      DispatchQueue.main.async {
+        handleServeLine(line, enc: enc, dec: dec)
+      }
     }
-    serveOut = nil; serveStdin = nil
-    if let json = try? enc.encode(res), let s = String(data: json, encoding: .utf8) {
-      print(s); fflush(stdout)
+    DispatchQueue.main.async {
+      stopServeWatch()
+      exit(0)
     }
   }
+  RunLoop.main.run()
   exit(0)
 }
 

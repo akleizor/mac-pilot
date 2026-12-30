@@ -11,6 +11,9 @@ rl.on("line", (line) => {
   const [cmd, ...rest] = req.args;
   if (cmd === "echo") {
     process.stdout.write(JSON.stringify({ id: req.id, ok: true, out: rest.join(" ") + (req.stdin ? ":" + req.stdin : "") }) + "\\n");
+  } else if (cmd === "emit-event") {
+    process.stdout.write(JSON.stringify({ event: "ax-change", app: rest[0] || "App", notification: "AXTitleChanged" }) + "\\n");
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, out: "emitted" }) + "\\n");
   } else if (cmd === "fail") {
     process.stdout.write(JSON.stringify({ id: req.id, ok: false, err: "stale ref 9" }) + "\\n");
   } else if (cmd === "crash") {
@@ -37,6 +40,16 @@ describe("createAxDaemon persistent NDJSON transport", () => {
       await assert.rejects(() => d.call(["fail"]), /stale ref 9/);
       // Still alive after handled command error
       assert.equal(await d.call(["echo", "still-up"]), "still-up");
+      // Unsolicited push events route to onEvent without disturbing call replies
+      const seen = [];
+      const unsub = d.onEvent((ev) => seen.push(ev));
+      assert.equal(await d.call(["emit-event", "Settings"]), "emitted");
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].event, "ax-change");
+      assert.equal(seen[0].app, "Settings");
+      unsub();
+      assert.equal(await d.call(["emit-event", "Settings"]), "emitted");
+      assert.equal(seen.length, 1);
     } finally {
       await d.close();
     }
