@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  assessEffect, InvalidPlanError, parseAgentArgs, pruneOldImages,
+  assessEffect, compactMessagesForCache, InvalidPlanError, parseAgentArgs, pruneOldImages,
   resolveEngine, resolveProvider, runAgent, structuralSig, validateBatch,
 } from "../lib/agent.mjs";
 import { makeSolid, makeStriped, sseResponse } from "./helpers.mjs";
@@ -133,13 +133,26 @@ describe("validateBatch & parseAgentArgs", () => {
     assert.deepEqual(o.values, [{ name: "q", text: "a=b" }]);
   });
 
-  test("pruneOldImages keeps only the newest N images", () => {
+  test("pruneOldImages and compactMessagesForCache preserve append-only prefix until high-water", () => {
     const msgs = [1, 2, 3, 4].map((n) => ({ role: "user", text: `m${n}`, images: [{ base64: `img${n}`, mediaType: "image/png" }] }));
     const pruned = pruneOldImages(msgs, 2);
     assert.equal(pruned[0].images.length, 0);
     assert.equal(pruned[1].images.length, 0);
     assert.equal(pruned[2].images[0].base64, "img3");
     assert.equal(pruned[3].images[0].base64, "img4");
+
+    // Below or at highWater: zero mutation so KV-cache prefix stays byte-identical
+    const snap = msgs.slice();
+    assert.equal(compactMessagesForCache(msgs, { highWater: 4, keep: 2 }), false);
+    for (let i = 0; i < msgs.length; i++) assert.strictEqual(msgs[i], snap[i]);
+
+    // Above highWater: compacts in-place down to keep
+    msgs.push({ role: "user", text: "m5", images: [{ base64: "img5", mediaType: "image/jpeg" }] });
+    assert.equal(compactMessagesForCache(msgs, { highWater: 4, keep: 2 }), true);
+    assert.equal(msgs[0].images.length, 0);
+    assert.equal(msgs[2].images.length, 0);
+    assert.equal(msgs[3].images[0].base64, "img4");
+    assert.equal(msgs[4].images[0].base64, "img5");
   });
 });
 
@@ -482,5 +495,119 @@ describe("runAgent end-to-end flows", () => {
       assert.equal(res.ok, true);
       assert.equal(fetchCalls, 2);
     }
+  });
+
+  test("Phase 3: native JPEG frame + Retina zoom + Anthropic prompt-cache breakpoints + AXObserver push watcher", async () => {
+    // 1. Native pre-encoded JPEG + Retina crop + Anthropic cache_control & auto tool_choice
+    const sentPayloads = [];
+    const actedPts = [];
+    const thumbA = makeSolid(40, 20, [20, 40, 60, 255]);
+    const thumbB = makeSolid(40, 20, [200, 10, 10, 255]);
+    let turn = 0;
+    let shotCount = 0;
+    const res1 = await runAgent({
+      provider: { name: "anthropic", api: "anthropic", url: "https://example.test/v1/messages", key: "k", model: "m" },
+      o: { goal: "Zoom and click canvas", steps: 5, vision: "always", values: [], allowRisky: false, dryRun: false, stream: false },
+      surface: "test",
+      driver: {
+        observe: async () => makeObs("Canvas", []),
+        shot: async (opts) => {
+          shotCount++;
+          if (opts?.crop) {
+            return {
+              image: thumbA,
+              encoded: { base64: "CROP_JPEG_B64", mediaType: "image/jpeg", dataUrl: "data:image/jpeg;base64,CROP_JPEG_B64" },
+              region: { x: 200, y: 100, w: 400, h: 400 },
+              winW: 1000,
+              winH: 500,
+            };
+          }
+          return {
+            image: shotCount <= 2 ? thumbA : thumbB,
+            encoded: { base64: `FULL_JPEG_${shotCount}`, mediaType: "image/jpeg", dataUrl: `data:image/jpeg;base64,FULL_JPEG_${shotCount}` },
+            winW: 1000,
+            winH: 500,
+          };
+        },
+        act: async (_s, { px }) => { actedPts.push(px); return "clicked"; },
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          sentPayloads.push(JSON.parse(req.body));
+          turn++;
+          if (turn === 1) return anthropicToolReply([{ action: "zoom", x: 200, y: 100, w: 400, h: 400, effect: "none" }], "tu_z");
+          if (turn === 2) return anthropicToolReply([{ action: "click", x: 500, y: 500, effect: "none" }], "tu_c");
+          return anthropicToolReply([{ action: "done", summary: "ok", effect: "none" }], "tu_d");
+        },
+      },
+    });
+    assert.equal(res1.ok, true);
+    // Midpoint (500,500) of region (200..600, 100..500) -> full (400, 300) -> window (400, 150)
+    assert.deepEqual(actedPts, [{ x: 400, y: 150 }]);
+    // Anthropic prompt caching & Claude 5.5 compatible tool_choice
+    const p1 = sentPayloads[0];
+    assert.deepEqual(p1.tool_choice, { type: "auto" });
+    assert.deepEqual(p1.system[0].cache_control, { type: "ephemeral" });
+    assert.deepEqual(p1.tools[0].cache_control, { type: "ephemeral" });
+    assert.equal(p1.messages[0].content[0].source.media_type, "image/jpeg");
+    assert.equal(p1.messages[0].content[0].source.data, "FULL_JPEG_1");
+    assert.deepEqual(p1.messages[0].content.at(-1).cache_control, { type: "ephemeral" });
+    // Turn 2 received native Retina crop JPEG directly and kept Turn 1 prefix intact
+    const p2 = sentPayloads[1];
+    assert.equal(p2.messages[0].content[0].source.data, "FULL_JPEG_1");
+    assert.equal(p2.messages[2].content[0].content[0].source.data, "CROP_JPEG_B64");
+    assert.deepEqual(p2.messages[2].content[0].cache_control, { type: "ephemeral" });
+
+    // 2. Native AXObserver push watcher: 0 polling calls, ignores benign events, aborts on real drift, cleans up
+    const obsA = makeObs("Loading", [{ ref: "1", role: "Button", label: "Cancel", kind: "CLICK" }]);
+    const obsB = makeObs("Ready", [{ ref: "1", role: "Button", label: "Continue", kind: "CLICK" }]);
+    let currentObs = obsA;
+    let watchSigCalls = 0;
+    let unsubCount = 0;
+    let pushEvent = null;
+    let calls = 0;
+    const res2 = await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Wait for ready", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false },
+      surface: "test",
+      driver: {
+        observe: async () => currentObs,
+        watchSig: async () => { watchSigCalls++; return structuralSig(currentObs); },
+        subscribeWatch: async (cb) => {
+          pushEvent = cb;
+          return () => { unsubCount++; pushEvent = null; };
+        },
+        act: async () => "ok",
+      },
+      log: () => {},
+      io: {
+        watchIntervalMs: 60_000, // huge interval proves drift came from push, not polling
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          calls++;
+          if (calls === 1) {
+            return await new Promise((_resolve, reject) => {
+              req.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+              setImmediate(() => {
+                // Benign AX event first (sig unchanged) -> must NOT abort
+                pushEvent?.({ event: "ax-change", notification: "AXLayoutChanged" });
+                setImmediate(() => {
+                  // Real structural drift -> must abort immediately
+                  currentObs = obsB;
+                  pushEvent?.({ event: "ax-change", notification: "AXTitleChanged" });
+                });
+              });
+            });
+          }
+          return openaiToolReply([{ action: "done", summary: "pushed", effect: "none" }]);
+        },
+      },
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(calls, 2);
+    assert.ok(watchSigCalls >= 2);
+    assert.equal(unsubCount, 2);
   });
 });
