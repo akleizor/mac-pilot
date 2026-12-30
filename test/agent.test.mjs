@@ -443,38 +443,44 @@ describe("runAgent end-to-end flows", () => {
 
     const loadingObs = makeObs("Loading", [{ ref: "1", role: "Button", label: "Cancel", kind: "CLICK" }]);
     const readyObs = makeObs("Ready", [{ ref: "1", role: "Button", label: "Continue", kind: "CLICK" }]);
-    let currentObs = loadingObs;
-    let fetchCalls = 0;
 
-    const res = await runAgent({
-      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
-      o: { goal: "Wait for ready", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false },
-      surface: "test",
-      driver: {
-        observe: async () => currentObs,
-        watchSig: async () => structuralSig(currentObs),
-        act: async () => "ok",
-      },
-      log: () => {},
-      io: {
-        watchIntervalMs: 10,
-        sleepFn: noSleep,
-        fetchFn: async (_u, req) => {
-          fetchCalls++;
-          if (fetchCalls === 1) {
-            // Simulate external UI change while LLM is still thinking
-            currentObs = readyObs;
-            return await new Promise((_resolve, reject) => {
-              req.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
-            });
-          }
-          assert.match(req.body, /Window changed while deciding/);
-          assert.match(req.body, /Continue/);
-          return openaiToolReply([{ action: "done", summary: "saw ready", effect: "none" }]);
+    for (const [api, url, stream, reply] of [
+      ["openai", "https://example.test/v1/chat/completions", true, openaiToolReply],
+      ["anthropic", "https://example.test/v1/messages", false, anthropicToolReply],
+      ["openai", "https://example.test/v1/chat/completions", false, openaiToolReply],
+    ]) {
+      let currentObs = loadingObs;
+      let fetchCalls = 0;
+      const res = await runAgent({
+        provider: { name: api, api, url, key: "k", model: "m" },
+        o: { goal: "Wait for ready", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream },
+        surface: "test",
+        driver: {
+          observe: async () => currentObs,
+          watchSig: async () => structuralSig(currentObs),
+          act: async () => "ok",
         },
-      },
-    });
-    assert.equal(res.ok, true);
-    assert.equal(fetchCalls, 2);
+        log: () => {},
+        io: {
+          watchIntervalMs: 10,
+          sleepFn: noSleep,
+          fetchFn: async (_u, req) => {
+            fetchCalls++;
+            if (fetchCalls === 1) {
+              // Simulate external UI change while LLM is still thinking
+              currentObs = readyObs;
+              return await new Promise((_resolve, reject) => {
+                req.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+              });
+            }
+            assert.match(req.body, /Window changed while deciding/);
+            assert.match(req.body, /Continue/);
+            return reply([{ action: "done", summary: "saw ready", effect: "none" }]);
+          },
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.equal(fetchCalls, 2);
+    }
   });
 });
