@@ -57,7 +57,9 @@ $M shot --app TradingView /tmp/tv.png && $M drag --app TradingView --at 620,410 
   is not a blocker and needs no restoration when the work ends.
 - **Split Outer Brain vs Inner Hand-Eye (no micro-turns).**
   - **1–2 known deterministic steps**: chain them in one shell call (`&&`), checks included (0 extra LLM calls; an outer turn costs 10–30 s while an action costs 0.1–0.3 s).
-  - **Multi-step, exploratory, cross-dialog, or visual/canvas UI work**: delegate the whole UI sub-goal in **one** call to `mac flow --app NAME "GOAL"` (pass `--value`/`--secret` for credentials so values stay local). `mac flow` runs as its own lightweight inner agent (`--effort low`, auto-escalating on stuck/zoom, decoupled via `MAC_FLOW_PROVIDER`/`MAC_FLOW_MODEL`/`MAC_FLOW_URL`/`MAC_FLOW_EFFORT`), keeping the outer high-effort agent's context clean and avoiding outer micro-turns.
+  - **Multi-step, exploratory, cross-dialog, or visual/canvas UI work**: delegate the whole UI sub-goal in **one** call to `mac flow --app NAME "GOAL"` (pass `--value`/`--secret` for credentials so values stay local). `mac flow` runs as its own lightweight inner agent (`--effort low`, auto-escalating on stuck/zoom), keeping the outer high-effort agent's context clean and avoiding outer micro-turns. Run `mac flow --help` for full options; configure its model independently via:
+    - Provider API: `MAC_FLOW_PROVIDER=<anthropic|gemini|deepseek|openai|openrouter> MAC_FLOW_MODEL=<id>` (+ provider key or `MAC_FLOW_API_KEY`)
+    - Gateway / Ollama: `MAC_FLOW_URL=<base-url> MAC_FLOW_MODEL=<id>` (+ optional `MAC_FLOW_API_KEY`), or pass `--provider`/`--url`/`--model`/`--effort` inline.
 - **Look, then act.** A prompt may or may not come, with or without a password field:
   `dump` (or `wait TEXT`) and act on what is there, never on what you expect. A label
   you know may be missing takes `--wait 0`, so its absence costs nothing.
