@@ -341,7 +341,7 @@ the last `dump` saw. The Accessibility permission belongs to the app that runs
 
 `flow` supports two engines:
 - **Vision+AX batch agent (`lib/agent.mjs`, default for any LLM):** takes 1–8 ordered
-  actions per model turn (`click`, `drag`, `type`, `key`, `scroll`, `menu`, `wait`,
+  actions per model turn (`click`, `drag`, `type`, `key`, `scroll`, `menu`,
   `zoom`, `look`, `done`, `blocked`), mixing AX/web `@N` refs with 0–1000 window
   coordinates. Works with any OpenAI-compatible endpoint (`--provider openai|gemini|deepseek|openrouter`,
   or `DECISION_URL` / `--url` for a gateway or Ollama) and native Anthropic Messages

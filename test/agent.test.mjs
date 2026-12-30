@@ -113,6 +113,7 @@ describe("validateBatch & parseAgentArgs", () => {
     { id: "nested-zoom", args: { steps: [{ action: "zoom", x: 0, y: 0, w: 100, h: 100, effect: "none" }] }, ctx: { ...baseCtx, activeZoom: { region: { x: 0, y: 0, w: 200, h: 200 } } }, pattern: /nested zoom/ },
     { id: "strict-values-blocks-literal", args: { steps: [{ action: "type", ref: "1", text: "abc", effect: "none" }] }, ctx: { ...baseCtx, strictValues: true }, pattern: /strict-values/ },
     { id: "vision-never-blocks-look", args: { steps: [{ action: "look", effect: "none" }] }, ctx: { ...baseCtx, visionMode: "never" }, pattern: /vision never/ },
+    { id: "removed-wait-action", args: { steps: [{ action: "wait", ms: 500, effect: "none" }] }, ctx: baseCtx, pattern: /unknown action/ },
   ]) {
     test(`rejects ${id}`, () => {
       assert.throws(() => validateBatch(args, ctx), (e) => e instanceof InvalidPlanError && pattern.test(e.message));
