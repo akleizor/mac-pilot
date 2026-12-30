@@ -39,11 +39,14 @@ done: 1 action(s) in 1.3s — {"app":"System Settings","window":"About"} (verify
   there, 4 timed out, 5 busy) with a `retry:` line saying whether running it again
   is safe. Each agent session keeps its own `@N` refs and actions on one app take
   turns, so several agents can drive one app.
-- **Runs without an agent**: `flow "GOAL"` asks
-  [TypeSafe Jev](https://typesafe.ai) (or any OpenAI-compatible model) to choose
-  each step (~0.3 s) among what is on screen, and stops on anything risky;
-  `plan FILE` runs deterministic steps with checked postconditions and one
-  bounded recovery.
+- **Runs without an agent**: `flow "GOAL"` runs either
+  [TypeSafe Jev](https://typesafe.ai) (~0.3 s single-step choice) or the built-in
+  multi-step **Vision+AX batch agent** (`lib/agent.mjs`) against any LLM
+  (Anthropic/Claude, Gemini, DeepSeek, OpenAI, OpenRouter, Ollama, or any
+  OpenAI-compatible gateway via `DECISION_URL` + `--model`), with 1–8 step
+  batches, close-up `zoom` crops, local pixel-diff verification, and an
+  asymmetric effect risk gate; `plan FILE` runs deterministic steps with checked
+  postconditions and one bounded recovery.
 
 A routine Settings flow takes 2–4 s.
 

@@ -971,6 +971,12 @@ case ("click", 2):
   let (app, _, els, win, it) = resolve(args[0], args[1], kind: "CLICK")
   press(app, win, els[Int(it.ref)! - 1])
   print("clicked \(it.role) \"\(it.label)\"")
+case ("type", 1): // type into whatever has focus in APP (e.g. after click --at on a canvas or empty-AX app)
+  let (app, _) = appRoot(args[0])
+  let text = stdinText()
+  if front { inFront(app) { typeText(text, pid: nil); if submit { usleep(100_000); _ = keyStroke("return", pid: nil) } } }
+  else { toApp(app) { typeText(text, pid: app.processIdentifier) } }
+  print("typed into \(args[0])")
 case ("type", 2): // the text arrives on stdin, never on a command line
   let (app, _, els, _, it) = resolve(args[0], args[1], kind: "TYPE_TEXT")
   let el = els[Int(it.ref)! - 1], text = stdinText()
