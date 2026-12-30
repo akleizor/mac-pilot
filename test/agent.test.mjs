@@ -2,32 +2,9 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   assessEffect, InvalidPlanError, parseAgentArgs, pruneOldImages,
-  resolveProvider, runAgent, validateBatch,
+  resolveEngine, resolveProvider, runAgent, validateBatch,
 } from "../lib/agent.mjs";
-
-function makeSolid(width, height, r, g, b) {
-  const rgba = new Uint8Array(width * height * 4);
-  for (let i = 0; i < rgba.length; i += 4) {
-    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
-  }
-  return { width, height, rgba };
-}
-
-function makeStriped(width, height, shiftY = 0) {
-  const img = makeSolid(width, height, 245, 245, 245);
-  for (let y = 0; y < height; y++) {
-    const srcY = y - shiftY;
-    const band = Math.floor(srcY / 10);
-    if (((srcY % 10) + 10) % 10 >= 4) continue;
-    for (let x = 0; x < width; x++) {
-      const i = (y * width + x) * 4;
-      img.rgba[i] = (band * 67 + Math.floor(x / 12) * 31) & 0xff;
-      img.rgba[i + 1] = (band * 113 + Math.floor(x / 12) * 53) & 0xff;
-      img.rgba[i + 2] = (band * 197 + Math.floor(x / 12) * 97) & 0xff;
-    }
-  }
-  return img;
-}
+import { makeSolid, makeStriped } from "./helpers.mjs";
 
 const makeObs = (window, items = [], context = []) => ({
   where: { app: "TestApp", window },
@@ -84,6 +61,19 @@ describe("resolveProvider (multi-provider, zero hardcoded models)", () => {
     assert.throws(() => resolveProvider({ model: "m" }, {}), /no provider configured/);
     assert.throws(() => resolveProvider({ provider: "bogus", model: "m" }, {}), /unknown provider/);
   });
+
+  for (const { id, o, env, want } of [
+    { id: "explicit-jev-wins", o: { engine: "jev", provider: "openai", model: "m" }, env: { OPENAI_API_KEY: "k" }, want: "jev" },
+    { id: "explicit-agent-wins", o: { engine: "agent" }, env: { TYPESAFE_API_KEY: "tk" }, want: "agent" },
+    { id: "typesafe-defaults-to-jev", o: {}, env: { TYPESAFE_API_KEY: "tk" }, want: "jev" },
+    { id: "provider-flag-picks-agent", o: { provider: "deepseek", model: "m" }, env: { TYPESAFE_API_KEY: "tk" }, want: "agent" },
+    { id: "decision-url-picks-agent", o: {}, env: { DECISION_URL: "http://x/v1" }, want: "agent" },
+    { id: "provider-key-without-typesafe-picks-agent", o: {}, env: { ANTHROPIC_API_KEY: "ak" }, want: "agent" },
+  ]) {
+    test(`resolveEngine: ${id}`, () => {
+      assert.equal(resolveEngine(o, env), want);
+    });
+  }
 });
 
 describe("assessEffect (asymmetric risk gate)", () => {
@@ -139,7 +129,7 @@ describe("validateBatch & parseAgentArgs", () => {
     assert.equal(o.provider, "deepseek");
     assert.equal(o.model, "ds-v");
     assert.equal(o.vision, "always");
-    assert.deepEqual(o.values, [{ name: "q", text: "a=b", secret: false }]);
+    assert.deepEqual(o.values, [{ name: "q", text: "a=b" }]);
   });
 
   test("pruneOldImages keeps only the newest N images", () => {

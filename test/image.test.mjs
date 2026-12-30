@@ -5,43 +5,7 @@ import {
   cropRegion, decodePng, encodePng, mapFromCrop, normToWindow,
   parseShotOutput, patchChanged, resizeImage, scrollMoved, validZoomRegion,
 } from "../lib/image.mjs";
-
-function makeSolid(width, height, r, g, b, a = 255) {
-  const rgba = new Uint8Array(width * height * 4);
-  for (let i = 0; i < rgba.length; i += 4) {
-    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = a;
-  }
-  return { width, height, rgba };
-}
-
-function paintRect(img, x0, y0, w, h, r, g, b) {
-  for (let y = Math.max(0, y0); y < Math.min(img.height, y0 + h); y++) {
-    for (let x = Math.max(0, x0); x < Math.min(img.width, x0 + w); x++) {
-      const i = (y * img.width + x) * 4;
-      img.rgba[i] = r; img.rgba[i + 1] = g; img.rgba[i + 2] = b; img.rgba[i + 3] = 255;
-    }
-  }
-}
-
-// Build a synthetic striped list whose rows have distinct colors so shift voting is unambiguous.
-function makeStriped(width, height, shiftY = 0, shiftX = 0) {
-  const img = makeSolid(width, height, 240, 240, 240);
-  for (let y = 0; y < height; y++) {
-    const srcY = y - shiftY;
-    const band = Math.floor(srcY / 10);
-    const inStripe = ((srcY % 10) + 10) % 10 < 4;
-    if (!inStripe) continue;
-    for (let x = 0; x < width; x++) {
-      const srcX = x - shiftX;
-      const r = ((band * 67 + Math.floor(srcX / 12) * 31) & 0xff);
-      const g = ((band * 113 + Math.floor(srcX / 12) * 53) & 0xff);
-      const b = ((band * 197 + Math.floor(srcX / 12) * 97) & 0xff);
-      const i = (y * width + x) * 4;
-      img.rgba[i] = r; img.rgba[i + 1] = g; img.rgba[i + 2] = b;
-    }
-  }
-  return img;
-}
+import { makeSolid, makeStriped, paintRect } from "./helpers.mjs";
 
 // Construct a raw PNG with specific colorType and filter byte to verify all decoder branches.
 function buildRawPng(width, height, colorType, filterByte, rowBytes) {
@@ -125,7 +89,7 @@ describe("image.mjs PNG codec, crop/resize, and pixel verification", () => {
   test("parseShotOutput parses Retina and 1x output and rejects garbage", () => {
     assert.deepEqual(
       parseShotOutput("saved 2560x1600 /tmp/a.png (window 1280x800 points)"),
-      { imgW: 2560, imgH: 1600, winW: 1280, winH: 800 },
+      { winW: 1280, winH: 800 },
     );
     assert.throws(() => parseShotOutput("something else"), /unexpected shot output/);
   });
