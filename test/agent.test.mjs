@@ -45,7 +45,7 @@ describe("resolveProvider (multi-provider, zero hardcoded models)", () => {
     { id: "openrouter", opts: { provider: "openrouter", model: "m-or" }, env: { OPENROUTER_API_KEY: "ork" }, expectApi: "openai", expectUrl: "https://openrouter.ai/api/v1/chat/completions", expectKey: "ork" },
     { id: "custom-openai-url", opts: { model: "m-local" }, env: { DECISION_URL: "http://127.0.0.1:11434/v1" }, expectApi: "openai", expectUrl: "http://127.0.0.1:11434/v1/chat/completions", expectKey: "" },
     { id: "custom-anthropic-url", opts: { url: "https://gw.corp/v1/messages", model: "m-corp" }, env: { DECISION_KEY: "ck" }, expectApi: "anthropic", expectUrl: "https://gw.corp/v1/messages", expectKey: "ck" },
-    { id: "auto-detect-deepseek", opts: {}, env: { DEEPSEEK_API_KEY: "dk2", MAC_MODEL: "m-ds2" }, expectApi: "openai", expectUrl: "https://api.deepseek.com/v1/chat/completions", expectKey: "dk2" },
+    { id: "auto-detect-deepseek", opts: {}, env: { DEEPSEEK_API_KEY: "dk2", MACPILOT_MODEL: "m-ds2" }, expectApi: "openai", expectUrl: "https://api.deepseek.com/v1/chat/completions", expectKey: "dk2" },
   ]) {
     test(`resolves ${id}`, () => {
       const p = resolveProvider(opts, env);
@@ -611,22 +611,22 @@ describe("runAgent end-to-end flows", () => {
     assert.equal(unsubCount, 2);
   });
 
-  test("Phase 4: decoupled MAC_FLOW_* config, --effort auto-escalation, and 400 effort fallback", async () => {
-    // 1. MAC_FLOW_* overrides MAC_* / DECISION_* cleanly without touching outer agent env
+  test("Phase 4: decoupled MACPILOT_FLOW_* config, --effort auto-escalation, and 400 effort fallback", async () => {
+    // 1. MACPILOT_FLOW_* overrides MAC_* / DECISION_* cleanly without touching outer agent env
     const p = resolveProvider({}, {
-      MAC_MODEL: "outer-heavy",
-      MAC_FLOW_PROVIDER: "anthropic",
-      MAC_FLOW_MODEL: "inner-fast",
-      MAC_FLOW_API_KEY: "flow-key",
+      MACPILOT_MODEL: "outer-heavy",
+      MACPILOT_FLOW_PROVIDER: "anthropic",
+      MACPILOT_FLOW_MODEL: "inner-fast",
+      MACPILOT_FLOW_API_KEY: "flow-key",
     });
     assert.equal(p.name, "anthropic");
     assert.equal(p.model, "inner-fast");
     assert.equal(p.key, "flow-key");
-    assert.equal(resolveEngine({}, { MAC_FLOW_MODEL: "inner-fast", TYPESAFE_API_KEY: "jev" }), "agent");
+    assert.equal(resolveEngine({}, { MACPILOT_FLOW_MODEL: "inner-fast", TYPESAFE_API_KEY: "jev" }), "agent");
 
-    // 2. --effort defaults to low, respects MAC_FLOW_EFFORT and off->none, auto-escalates on zoom/repair/stuck
+    // 2. --effort defaults to low, respects MACPILOT_FLOW_EFFORT and off->none, auto-escalates on zoom/repair/stuck
     assert.equal(parseAgentArgs(["do task"], [], "", {}).effort, "low");
-    assert.equal(parseAgentArgs(["do task"], [], "", { MAC_FLOW_EFFORT: "medium" }).effort, "medium");
+    assert.equal(parseAgentArgs(["do task"], [], "", { MACPILOT_FLOW_EFFORT: "medium" }).effort, "medium");
     assert.equal(parseAgentArgs(["--effort", "off", "do task"], [], "", {}).effort, "none");
     assert.equal(effectiveEffort("low"), "low");
     assert.equal(effectiveEffort("low", { repair: 1 }), "medium");

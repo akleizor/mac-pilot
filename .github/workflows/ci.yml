@@ -1,13 +1,16 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request: {}
 jobs:
   check:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
-      - run: node --check lib/mac.mjs && node --check lib/jev.mjs && node --check lib/plan.mjs && node --check lib/image.mjs && node --check lib/agent.mjs && node --check lib/stream.mjs && node --check lib/daemon.mjs && node lib/jev.mjs && node lib/plan.mjs && node --test test/image.test.mjs test/stream.test.mjs test/daemon.test.mjs test/agent.test.mjs
-      - run: swiftc -O lib/ax.swift -o /tmp/mac-ax && /tmp/mac-ax trusted && printf '{"id":1,"args":["trusted"]}\n' | /tmp/mac-ax serve
+      - run: node --check lib/macpilot.mjs && node --check lib/jev.mjs && node --check lib/plan.mjs && node --check lib/image.mjs && node --check lib/agent.mjs && node --check lib/stream.mjs && node --check lib/daemon.mjs && node lib/jev.mjs && node lib/plan.mjs && node --test test/image.test.mjs test/stream.test.mjs test/daemon.test.mjs test/agent.test.mjs
+      - run: swiftc -O lib/ax.swift -o /tmp/macpilot-ax && /tmp/macpilot-ax trusted && printf '{"id":1,"args":["trusted"]}\n' | /tmp/macpilot-ax serve
       - run: node setup-check.mjs
       - run: bash test/lease.sh && bash test/allow-untrusted.sh && bash test/browser-names.sh

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Check of mac vnc: the PNG encoder makes a valid, shrunk image, and (with MAC_PW set to the
+# Check of macpilot vnc: the PNG encoder makes a valid, shrunk image, and (with MAC_PW set to the
 # Mac login password and Screen Sharing on) a live shot reads a real frame. Exit 1 on a failure.
 set -u
 cd "$(dirname "$0")/.."
@@ -13,5 +13,5 @@ const idat = p.subarray(41, 41 + p.readUInt32BE(33)); if (inflateSync(idat).leng
 echo "ok png"
 [ -n "${MAC_PW:-}" ] || { echo "skip live shot: MAC_PW not set"; exit 0; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-bin/mac vnc --secret MAC_PW shot "$T/s.png" --region 0,0,64,64 | grep -q "desktop " && [ -s "$T/s.png" ] \
+bin/macpilot vnc --secret MAC_PW shot "$T/s.png" --region 0,0,64,64 | grep -q "desktop " && [ -s "$T/s.png" ] \
   && echo "ok live shot" || { echo "FAIL live shot"; exit 1; }

@@ -1,4 +1,4 @@
-// mac-ax: the Accessibility driver behind mac-ops. Each call is one short process:
+// macpilot-ax: the Accessibility driver behind macpilot. Each call is one short process:
 // it reads the app's window fresh, resolves its target and acts, so no state is kept
 // between calls. Presses, value sets and app-targeted key events leave the pointer,
 // keyboard focus and front app alone. The Accessibility grant belongs to the app that
@@ -94,18 +94,18 @@ func appRoot(_ name: String) throws -> (NSRunningApplication, AXUIElement) {
 }
 
 // dialogs such as SecurityAgent's password prompt have no focused or main window.
-// MAC_WINDOW=x,y,w,h picks the window with that frame instead (the agent's own browser window).
+// MACPILOT_WINDOW=x,y,w,h picks the window with that frame instead (the agent's own browser window).
 func window(_ root: AXUIElement) throws -> AXUIElement? {
-  if let want = ProcessInfo.processInfo.environment["MAC_WINDOW"] {
+  if let want = ProcessInfo.processInfo.environment["MACPILOT_WINDOW"] {
     let n = want.split(separator: ",").compactMap { Double($0) }
-    guard n.count == 4 else { try fail("MAC_WINDOW is not x,y,w,h") }
+    guard n.count == 4 else { try fail("MACPILOT_WINDOW is not x,y,w,h") }
     return ((attr(root, "AXWindows") as? [AXUIElement]) ?? []).first { w in
       guard let f = frame(w) else { return false }
       return abs(f.minX - n[0]) < 3 && abs(f.minY - n[1]) < 3 && abs(f.width - n[2]) < 3 && abs(f.height - n[3]) < 3
     }
   }
-  // MAC_WINDOW_TITLE (mac --window TITLE): the window with that exact title, else the one title containing it
-  if let want = ProcessInfo.processInfo.environment["MAC_WINDOW_TITLE"] {
+  // MACPILOT_WINDOW_TITLE (macpilot --window TITLE): the window with that exact title, else the one title containing it
+  if let want = ProcessInfo.processInfo.environment["MACPILOT_WINDOW_TITLE"] {
     let all = (attr(root, "AXWindows") as? [AXUIElement]) ?? []
     if let w = all.first(where: { clean(attr($0, "AXTitle")) == want }) { return w }
     let hits = all.filter { clean(attr($0, "AXTitle")).lowercased().contains(want.lowercased()) }
@@ -239,7 +239,7 @@ func find(_ d: Dump, _ spec: String, kind: String, was: (String, String)?) -> Re
   var pool = d.items
   if let (label, role) = was { // @N is its own slot: matching label + role alone failed when three buttons shared a label
     guard let n = Int(spec.dropFirst()), n >= 1, n <= d.items.count, d.items[n - 1].label == label, d.items[n - 1].role == role
-    else { return .failure(Miss(msg: "\(spec) no longer names \"\(label)\" [\(role)] (screen changed?); run mac dump")) }
+    else { return .failure(Miss(msg: "\(spec) no longer names \"\(label)\" [\(role)] (screen changed?); run macpilot dump")) }
     return .success(d.items[n - 1])
   } else {
     pool = pool.filter { $0.kind == kind }
@@ -250,9 +250,9 @@ func find(_ d: Dump, _ spec: String, kind: String, was: (String, String)?) -> Re
   }
   let hits = pool.filter(match)
   if hits.count == 1 { return .success(hits[0]) }
-  if hits.isEmpty { return .failure(Miss(msg: "nothing matches \(spec) (screen changed?); run mac dump")) }
+  if hits.isEmpty { return .failure(Miss(msg: "nothing matches \(spec) (screen changed?); run macpilot dump")) }
   let names = hits.prefix(6).map { "\"\($0.label)\" [\($0.role)]" }.joined(separator: ", ")
-  return .failure(Miss(msg: "\(spec) matches \(hits.count): \(names); run mac dump and use its @N"))
+  return .failure(Miss(msg: "\(spec) matches \(hits.count): \(names); run macpilot dump and use its @N"))
 }
 
 // ---------- keyboard ----------
@@ -382,7 +382,7 @@ func frame(_ el: AXUIElement) -> CGRect? {
 // shows at the edge of the screen, pinned, and moved back: that corner shows for a moment.
 func keepAwake(_ win: AXUIElement) {
   guard let wid = windowID(win), let slConnection, let slOcclusion else { return }
-  let mark = FileManager.default.temporaryDirectory.appendingPathComponent("mac-awake-\(wid)").path // window ids reset on reboot, as does this folder
+  let mark = FileManager.default.temporaryDirectory.appendingPathComponent("macpilot-awake-\(wid)").path // window ids reset on reboot, as does this folder
   if FileManager.default.fileExists(atPath: mark) { return }
   let pin = { var prev: UInt8 = 0; _ = slOcclusion(slConnection(), wid, 0, &prev); FileManager.default.createFile(atPath: mark, contents: nil) }
   if visible(wid) { return pin() }
@@ -686,7 +686,7 @@ func captureWindowImage(_ win: AXUIElement) throws -> CGImage {
   guard var wid = windowID(win), let slConnection, let slCapture else { try fail("window capture is unavailable") }
   guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0,
         let raw = CFArrayGetValueAtIndex(arr, 0)
-  else { try fail("capture returned nothing: grant Screen Recording to the app running mac") }
+  else { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
   return Unmanaged<CGImage>.fromOpaque(raw).takeUnretainedValue()
 }
 
@@ -808,7 +808,7 @@ func ocr(_ app: NSRunningApplication, _ win: AXUIElement) throws {
   for (i, (id, r)) in wins.enumerated() {
     var wid = id
     guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0 else {
-      if i == 0 { try fail("capture returned nothing: grant Screen Recording to the app running mac") }
+      if i == 0 { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
       continue
     }
     let img = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CGImage.self)
@@ -998,7 +998,7 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
   }
   if cmd == "front" { emit(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""); return }
   if !AXIsProcessTrusted() {
-    try fail("Accessibility is not granted to the app running mac; run mac setup")
+    try fail("Accessibility is not granted to the app running macpilot; run macpilot setup")
   }
   let was = take("--was", count: 2).map { ($0[0], $0[1]) }
   func pt(_ v: [String]?) throws -> CGPoint? {
@@ -1194,7 +1194,7 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     emit("pressed \(args[1])")
   case ("menu", 2): try menu(args[0], args[1])
   default:
-    try fail("usage: mac-ax dump|click|drag|scroll|type|act|key|menu|shot|ocr|serve APP ... | apps | running APP | front | trusted [--prompt]")
+    try fail("usage: macpilot-ax dump|click|drag|scroll|type|act|key|menu|shot|ocr|serve APP ... | apps | running APP | front | trusted [--prompt]")
   }
 }
 
@@ -1301,7 +1301,7 @@ func runServe() -> Never {
   setvbuf(stdout, nil, _IOLBF, 0)
   let enc = JSONEncoder(), dec = JSONDecoder()
   RunLoop.main.add(NSMachPort(), forMode: .default)
-  DispatchQueue(label: "mac-ax.stdin").async {
+  DispatchQueue(label: "macpilot-ax.stdin").async {
     while let line = readLine() {
       DispatchQueue.main.async {
         handleServeLine(line, enc: enc, dec: dec)

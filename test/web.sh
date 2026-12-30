@@ -5,10 +5,10 @@
 # and Chrome must never stay in front. Exit 1 on a failure.
 set -u
 cd "$(dirname "$0")/.."
-M=bin/mac A="Google Chrome" T=$(mktemp -d)
+M=bin/macpilot A="Google Chrome" T=$(mktemp -d)
 pgrep -xq "Google Chrome" && { echo "quit Google Chrome first: the check runs its own"; exit 2; }
 mkdir -p "$T/Default" && echo '{"browser":{"allow_javascript_apple_events":true}}' > "$T/Default/Preferences"
-"$M" setup >/dev/null 2>&1; D=~/.cache/mac/mac-ax-$(shasum -a 256 lib/ax.swift | cut -c1-12)
+"$M" setup >/dev/null 2>&1; D=~/.cache/macpilot/macpilot-ax-$(shasum -a 256 lib/ax.swift | cut -c1-12)
 "$D" launch "$A" -n --args --user-data-dir="$T" --no-first-run --no-default-browser-check \
   --window-position=200,150 --window-size=700,600 "file://$PWD/test/fixture.html" >/dev/null
 for _ in $(seq 20); do "$M" js --app "$A" 'document.title' 2>/dev/null | grep -q ready && break; sleep 0.25; done

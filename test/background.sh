@@ -5,14 +5,14 @@
 # Needs Google Chrome and the Accessibility grant; prints one line per check, exit 1 on a failure.
 set -u
 cd "$(dirname "$0")/.."
-M=bin/mac A="Google Chrome" T=$(mktemp -d)
+M=bin/macpilot A="Google Chrome" T=$(mktemp -d)
 pgrep -xq "Google Chrome" && { echo "quit Google Chrome first: the check runs its own"; exit 2; }
 [ "$(ioreg -n Root -d1 -a | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw - 2>/dev/null)" = true ] \
   && { echo "the screen is locked: background input needs an unlocked session, nothing run"; exit 2; }
 front() { osascript -e 'tell application "System Events" to get bundle identifier of first process whose frontmost is true'; }
 before=$(front)
-"$M" setup >/dev/null 2>&1; D=~/.cache/mac/mac-ax-$(shasum -a 256 lib/ax.swift | cut -c1-12) # the driver mac builds
-# launched the way mac launches apps: in the background, the front handed straight back
+"$M" setup >/dev/null 2>&1; D=~/.cache/macpilot/macpilot-ax-$(shasum -a 256 lib/ax.swift | cut -c1-12) # the driver macpilot builds
+# launched the way macpilot launches apps: in the background, the front handed straight back
 "$D" launch "$A" -n --args --user-data-dir="$T" --no-first-run --no-default-browser-check \
   --window-position=200,150 --window-size=700,600 "file://$PWD/test/fixture.html" >/dev/null
 for _ in $(seq 20); do "$M" dump --app "$A" 2>/dev/null | grep -q '"field"' && break; sleep 0.25; done
