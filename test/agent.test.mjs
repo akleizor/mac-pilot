@@ -1,0 +1,354 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  assessEffect, InvalidPlanError, parseAgentArgs, pruneOldImages,
+  resolveEngine, resolveProvider, runAgent, validateBatch,
+} from "../lib/agent.mjs";
+import { makeSolid, makeStriped } from "./helpers.mjs";
+
+const makeObs = (window, items = [], context = []) => ({
+  where: { app: "TestApp", window },
+  items,
+  context,
+  sig: JSON.stringify([window, items, context]),
+});
+
+const openaiToolReply = (steps, id = "tc_1") => ({
+  ok: true,
+  status: 200,
+  json: async () => ({
+    choices: [{
+      message: {
+        content: null,
+        tool_calls: [{ id, type: "function", function: { name: "desktop", arguments: JSON.stringify({ steps }) } }],
+      },
+    }],
+  }),
+});
+
+const anthropicToolReply = (steps, id = "tu_1") => ({
+  ok: true,
+  status: 200,
+  json: async () => ({
+    content: [{ type: "tool_use", id, name: "desktop", input: { steps } }],
+  }),
+});
+
+const noSleep = async () => {};
+
+describe("resolveProvider (multi-provider, zero hardcoded models)", () => {
+  for (const { id, opts, env, expectApi, expectUrl, expectKey } of [
+    { id: "anthropic", opts: { provider: "anthropic", model: "m-claude" }, env: { ANTHROPIC_API_KEY: "ak" }, expectApi: "anthropic", expectUrl: "https://api.anthropic.com/v1/messages", expectKey: "ak" },
+    { id: "gemini", opts: { provider: "gemini", model: "m-gem" }, env: { GEMINI_API_KEY: "gk" }, expectApi: "openai", expectUrl: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", expectKey: "gk" },
+    { id: "deepseek", opts: { provider: "deepseek", model: "m-ds" }, env: { DEEPSEEK_API_KEY: "dk" }, expectApi: "openai", expectUrl: "https://api.deepseek.com/v1/chat/completions", expectKey: "dk" },
+    { id: "openai", opts: { provider: "openai", model: "m-oai" }, env: { OPENAI_API_KEY: "ok" }, expectApi: "openai", expectUrl: "https://api.openai.com/v1/chat/completions", expectKey: "ok" },
+    { id: "openrouter", opts: { provider: "openrouter", model: "m-or" }, env: { OPENROUTER_API_KEY: "ork" }, expectApi: "openai", expectUrl: "https://openrouter.ai/api/v1/chat/completions", expectKey: "ork" },
+    { id: "custom-openai-url", opts: { model: "m-local" }, env: { DECISION_URL: "http://127.0.0.1:11434/v1" }, expectApi: "openai", expectUrl: "http://127.0.0.1:11434/v1/chat/completions", expectKey: "" },
+    { id: "custom-anthropic-url", opts: { url: "https://gw.corp/v1/messages", model: "m-corp" }, env: { DECISION_KEY: "ck" }, expectApi: "anthropic", expectUrl: "https://gw.corp/v1/messages", expectKey: "ck" },
+    { id: "auto-detect-deepseek", opts: {}, env: { DEEPSEEK_API_KEY: "dk2", MAC_MODEL: "m-ds2" }, expectApi: "openai", expectUrl: "https://api.deepseek.com/v1/chat/completions", expectKey: "dk2" },
+  ]) {
+    test(`resolves ${id}`, () => {
+      const p = resolveProvider(opts, env);
+      assert.equal(p.api, expectApi);
+      assert.equal(p.url, expectUrl);
+      assert.equal(p.key, expectKey);
+      assert.ok(p.model);
+    });
+  }
+
+  test("rejects missing model, missing provider, and unknown provider", () => {
+    assert.throws(() => resolveProvider({}, { OPENAI_API_KEY: "k" }), /no model specified/);
+    assert.throws(() => resolveProvider({ model: "m" }, {}), /no provider configured/);
+    assert.throws(() => resolveProvider({ provider: "bogus", model: "m" }, {}), /unknown provider/);
+  });
+
+  for (const { id, o, env, want } of [
+    { id: "explicit-jev-wins", o: { engine: "jev", provider: "openai", model: "m" }, env: { OPENAI_API_KEY: "k" }, want: "jev" },
+    { id: "explicit-agent-wins", o: { engine: "agent" }, env: { TYPESAFE_API_KEY: "tk" }, want: "agent" },
+    { id: "typesafe-defaults-to-jev", o: {}, env: { TYPESAFE_API_KEY: "tk" }, want: "jev" },
+    { id: "provider-flag-picks-agent", o: { provider: "deepseek", model: "m" }, env: { TYPESAFE_API_KEY: "tk" }, want: "agent" },
+    { id: "decision-url-picks-agent", o: {}, env: { DECISION_URL: "http://x/v1" }, want: "agent" },
+    { id: "provider-key-without-typesafe-picks-agent", o: {}, env: { ANTHROPIC_API_KEY: "ak" }, want: "agent" },
+  ]) {
+    test(`resolveEngine: ${id}`, () => {
+      assert.equal(resolveEngine(o, env), want);
+    });
+  }
+});
+
+describe("assessEffect (asymmetric risk gate)", () => {
+  for (const { id, step, control, winText, expectRisky, expectEffect } of [
+    { id: "benign-click", step: { action: "click", effect: "none" }, control: { label: "General" }, winText: "Settings", expectRisky: false },
+    { id: "model-cannot-downgrade-delete", step: { action: "click", effect: "none" }, control: { label: "Delete Account" }, winText: "", expectRisky: true, expectEffect: "delete" },
+    { id: "chinese-pay-blocked", step: { action: "click", effect: "none" }, control: { label: "確認付款" }, winText: "", expectRisky: true, expectEffect: "pay" },
+    { id: "generic-confirm-on-risky-window", step: { action: "click", effect: "none" }, control: { label: "OK" }, winText: "Erase all content and settings?", expectRisky: true, expectEffect: "delete" },
+    { id: "generic-confirm-on-benign-window", step: { action: "click", effect: "none" }, control: { label: "OK" }, winText: "Apply the new theme?", expectRisky: false },
+    { id: "model-escalation-honored", step: { action: "click", effect: "pay" }, control: { label: "Next" }, winText: "Checkout", expectRisky: true, expectEffect: "pay" },
+    { id: "destructive-shortcut", step: { action: "key", combo: "cmd+delete", effect: "none" }, control: null, winText: "", expectRisky: true, expectEffect: "delete" },
+  ]) {
+    test(id, () => {
+      const r = assessEffect(step, control, winText);
+      assert.equal(r.risky, expectRisky);
+      if (expectEffect) assert.equal(r.effect, expectEffect);
+    });
+  }
+});
+
+describe("validateBatch & parseAgentArgs", () => {
+  const baseCtx = {
+    itemsByRef: new Map([["1", { ref: "1", role: "Button", label: "Search", kind: "CLICK" }]]),
+    valuesByName: new Map([["pw", { name: "pw", text: "secret-val" }]]),
+    strictValues: false,
+    activeZoom: null,
+    zoomCount: 0,
+    visionMode: "auto",
+  };
+
+  for (const { id, args, ctx, pattern } of [
+    { id: "empty-batch", args: { steps: [] }, ctx: baseCtx, pattern: /step count/ },
+    { id: "solo-mixed", args: { steps: [{ action: "click", ref: "1", effect: "none" }, { action: "done", effect: "none" }] }, ctx: baseCtx, pattern: /solo action/ },
+    { id: "unknown-ref", args: { steps: [{ action: "click", ref: "99", effect: "none" }] }, ctx: baseCtx, pattern: /unknown ref/ },
+    { id: "invalid-zoom-box", args: { steps: [{ action: "zoom", x: 900, y: 0, w: 200, h: 100, effect: "none" }] }, ctx: baseCtx, pattern: /invalid zoom/ },
+    { id: "zoom-budget-exhausted", args: { steps: [{ action: "zoom", x: 0, y: 0, w: 100, h: 100, effect: "none" }] }, ctx: { ...baseCtx, zoomCount: 3 }, pattern: /budget/ },
+    { id: "nested-zoom", args: { steps: [{ action: "zoom", x: 0, y: 0, w: 100, h: 100, effect: "none" }] }, ctx: { ...baseCtx, activeZoom: { region: { x: 0, y: 0, w: 200, h: 200 } } }, pattern: /nested zoom/ },
+    { id: "strict-values-blocks-literal", args: { steps: [{ action: "type", ref: "1", text: "abc", effect: "none" }] }, ctx: { ...baseCtx, strictValues: true }, pattern: /strict-values/ },
+    { id: "vision-never-blocks-look", args: { steps: [{ action: "look", effect: "none" }] }, ctx: { ...baseCtx, visionMode: "never" }, pattern: /vision never/ },
+  ]) {
+    test(`rejects ${id}`, () => {
+      assert.throws(() => validateBatch(args, ctx), (e) => e instanceof InvalidPlanError && pattern.test(e.message));
+    });
+  }
+
+  test("parseAgentArgs parses provider, model, vision and value flags", () => {
+    const o = parseAgentArgs(
+      ["Open About", "--app", "System Settings", "--provider", "deepseek", "--model", "ds-v", "--vision", "always", "--value", "q=a=b"],
+      ["--app"],
+    );
+    assert.equal(o.goal, "Open About");
+    assert.equal(o.app, "System Settings");
+    assert.equal(o.provider, "deepseek");
+    assert.equal(o.model, "ds-v");
+    assert.equal(o.vision, "always");
+    assert.deepEqual(o.values, [{ name: "q", text: "a=b" }]);
+  });
+
+  test("pruneOldImages keeps only the newest N images", () => {
+    const msgs = [1, 2, 3, 4].map((n) => ({ role: "user", text: `m${n}`, images: [{ base64: `img${n}`, mediaType: "image/png" }] }));
+    const pruned = pruneOldImages(msgs, 2);
+    assert.equal(pruned[0].images.length, 0);
+    assert.equal(pruned[1].images.length, 0);
+    assert.equal(pruned[2].images[0].base64, "img3");
+    assert.equal(pruned[3].images[0].base64, "img4");
+  });
+});
+
+describe("runAgent end-to-end flows", () => {
+  test("executes multi-step batch with local secret value (never sent to model)", async () => {
+    const sentBodies = [];
+    let turn = 0;
+    const fetchFn = async (_u, req) => {
+      sentBodies.push(req.body);
+      if (++turn === 1) {
+        return openaiToolReply([
+          { action: "type", ref: "1", value_name: "token", effect: "none" },
+          { action: "key", combo: "return", effect: "none" },
+        ]);
+      }
+      return openaiToolReply([{ action: "done", summary: "submitted", effect: "none" }]);
+    };
+    const acted = [];
+    let obsN = 0;
+    const views = [
+      makeObs("Search", [{ ref: "1", role: "TextField", label: "Query", kind: "TYPE_TEXT" }]),
+      makeObs("Results", [{ ref: "1", role: "StaticText", label: "Found", kind: "CLICK" }]),
+    ];
+    const driver = {
+      observe: async () => views[Math.min(obsN++, views.length - 1)],
+      act: async (step, { target }) => { acted.push({ action: step.action, ref: target?.ref, text: step.resolvedText, combo: step.combo }); return step.action; },
+    };
+    const res = await runAgent({
+      provider: { name: "deepseek", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Search", steps: 5, vision: "never", values: [{ name: "token", text: "TOP-secret-99" }], allowRisky: false, dryRun: false },
+      surface: "test app",
+      driver,
+      log: () => {},
+      io: { fetchFn, sleepFn: noSleep },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.actions, 2);
+    assert.equal(acted[0].text, "TOP-secret-99");
+    assert.equal(acted[1].combo, "return");
+    assert.ok(sentBodies.every((b) => !b.includes("TOP-secret-99")));
+  });
+
+  test("auto-vision + close-up zoom maps crop coords to window points and guards staleness", async () => {
+    const img1 = makeSolid(200, 100, 20, 20, 20);
+    const imgAfterClick = makeSolid(200, 100, 20, 20, 20);
+    for (let y = 30; y < 70; y++) for (let x = 60; x < 100; x++) {
+      const i = (y * 200 + x) * 4;
+      imgAfterClick.rgba[i] = 240; imgAfterClick.rgba[i + 1] = 240; imgAfterClick.rgba[i + 2] = 240;
+    }
+    const shots = [
+      { image: img1, imgW: 200, imgH: 100, winW: 1000, winH: 500 }, // initial auto-vision shot
+      { image: img1, imgW: 200, imgH: 100, winW: 1000, winH: 500 }, // zoom verification shot (unchanged -> crop)
+      { image: imgAfterClick, imgW: 200, imgH: 100, winW: 1000, winH: 500 }, // post-click shot (changed!)
+    ];
+    let shotIdx = 0, turn = 0;
+    const clickedAt = [];
+    const fetchFn = async (_u, req) => {
+      turn++;
+      const body = JSON.parse(req.body);
+      if (turn === 1) return anthropicToolReply([{ action: "zoom", x: 200, y: 200, w: 400, h: 400, effect: "none" }]);
+      if (turn === 2) return anthropicToolReply([{ action: "click", x: 500, y: 500, effect: "none" }]);
+      // Verify tool_result reported visible change near target.
+      const last = JSON.stringify(body.messages.at(-1));
+      assert.match(last, /visible change near target/);
+      return anthropicToolReply([{ action: "done", summary: "clicked canvas", effect: "none" }]);
+    };
+    const driver = {
+      observe: async () => makeObs("Canvas", []),
+      shot: async () => shots[Math.min(shotIdx++, shots.length - 1)],
+      act: async (step, { px }) => { clickedAt.push(px); return `clicked at ${px.x},${px.y}`; },
+    };
+    const res = await runAgent({
+      provider: { name: "anthropic", api: "anthropic", url: "https://example.test/v1/messages", key: "k", model: "m" },
+      o: { goal: "Click chart", steps: 6, vision: "auto", values: [], allowRisky: false, dryRun: false },
+      surface: "canvas app",
+      driver,
+      log: () => {},
+      io: { fetchFn, sleepFn: noSleep },
+    });
+    assert.equal(res.ok, true);
+    // Zoom box x:[200..600], y:[200..600]; crop point (500,500) -> full (400,400) -> window (400,200).
+    assert.deepEqual(clickedAt, [{ x: 400, y: 200 }]);
+  });
+
+  test("stale zoom rejects crop and returns fresh full window when target region drifted", async () => {
+    const imgBefore = makeSolid(200, 100, 10, 10, 10);
+    const imgDrifted = makeSolid(200, 100, 220, 220, 220);
+    const shots = [
+      { image: imgBefore, imgW: 200, imgH: 100, winW: 200, winH: 100 },
+      { image: imgDrifted, imgW: 200, imgH: 100, winW: 200, winH: 100 },
+    ];
+    let shotIdx = 0, turn = 0;
+    const fetchFn = async (_u, req) => {
+      turn++;
+      if (turn === 1) return openaiToolReply([{ action: "zoom", x: 100, y: 100, w: 300, h: 300, effect: "none" }]);
+      assert.match(req.body, /Target region changed/);
+      return openaiToolReply([{ action: "done", effect: "none" }]);
+    };
+    await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Check", steps: 4, vision: "always", values: [], allowRisky: false, dryRun: false },
+      surface: "test",
+      driver: { observe: async () => makeObs("Win", []), shot: async () => shots[Math.min(shotIdx++, shots.length - 1)], act: async () => "ok" },
+      log: () => {},
+      io: { fetchFn, sleepFn: noSleep },
+    });
+    assert.equal(turn, 2);
+  });
+
+  test("risky step aborts entire batch before step 1 executes", async () => {
+    const acted = [];
+    const fetchFn = async () => openaiToolReply([
+      { action: "click", ref: "1", effect: "none" },
+      { action: "click", ref: "2", effect: "none" }, // locally detected as Delete
+    ]);
+    const obs = makeObs("Settings", [
+      { ref: "1", role: "Button", label: "General", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "Delete Account", kind: "CLICK" },
+    ]);
+    await assert.rejects(
+      runAgent({
+        provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+        o: { goal: "Clean", steps: 5, vision: "never", values: [], allowRisky: false, dryRun: false },
+        surface: "test",
+        driver: { observe: async () => obs, act: async (s) => { acted.push(s); return "ok"; } },
+        log: () => {},
+        io: { fetchFn, sleepFn: noSleep },
+      }),
+      /risky step 2.*nothing executed/,
+    );
+    assert.equal(acted.length, 0);
+  });
+
+  test("local scroll verification, fallback text JSON, 429 retry, and stuck circuit breaker", async () => {
+    const striped0 = makeStriped(160, 180, 0);
+    const stripedScrolled = makeStriped(160, 180, -24);
+    const shots = [
+      { image: striped0, imgW: 160, imgH: 180, winW: 160, winH: 180 },
+      { image: stripedScrolled, imgW: 160, imgH: 180, winW: 160, winH: 180 },
+      // 3 static shots to trigger stuck breaker
+      { image: stripedScrolled, imgW: 160, imgH: 180, winW: 160, winH: 180 },
+      { image: stripedScrolled, imgW: 160, imgH: 180, winW: 160, winH: 180 },
+      { image: stripedScrolled, imgW: 160, imgH: 180, winW: 160, winH: 180 },
+    ];
+    let shotIdx = 0, calls = 0, sawScrollVerified = false;
+    const fetchFn = async (_u, req) => {
+      calls++;
+      if (calls === 1) return { ok: false, status: 429, text: async () => "rate limited" };
+      if (calls === 2) {
+        // Return JSON inside plain text content (fallback parser, no tool_calls).
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: '```json\n{"steps":[{"action":"scroll","direction":"down","lines":5,"effect":"none"}]}\n```' } }] }),
+        };
+      }
+      if (req.body.includes("scroll verified")) sawScrollVerified = true;
+      return openaiToolReply([{ action: "click", x: 500, y: 500, effect: "none" }]);
+    };
+    await assert.rejects(
+      runAgent({
+        provider: { name: "gemini", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+        o: { goal: "Scroll and click", steps: 10, vision: "always", values: [], allowRisky: false, dryRun: false },
+        surface: "test",
+        driver: { observe: async () => makeObs("List", []), shot: async () => shots[Math.min(shotIdx++, shots.length - 1)], act: async () => "ok" },
+        log: () => {},
+        io: { fetchFn, sleepFn: noSleep },
+      }),
+      /last 3 rounds produced no visible or AX change/,
+    );
+    assert.equal(sawScrollVerified, true);
+  });
+
+  test("self-repairs InvalidPlanError without touching desktop and stops mid-batch on stale ref", async () => {
+    let calls = 0;
+    const acted = [];
+    const fetchFn = async (_u, req) => {
+      calls++;
+      if (calls === 1) return openaiToolReply([{ action: "click", ref: "999", effect: "none" }]); // bad ref -> repair
+      if (calls === 2) {
+        assert.match(req.body, /Invalid plan/);
+        return openaiToolReply([
+          { action: "click", ref: "1", effect: "none" },
+          { action: "click", ref: "2", effect: "none" }, // will throw stale ref
+          { action: "key", combo: "return", effect: "none" }, // must be skipped!
+        ]);
+      }
+      assert.match(req.body, /remaining steps skipped/);
+      return openaiToolReply([{ action: "done", effect: "none" }]);
+    };
+    const obs = makeObs("App", [
+      { ref: "1", role: "Button", label: "One", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "Two", kind: "CLICK" },
+    ]);
+    const res = await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Test recovery", steps: 5, vision: "never", values: [], allowRisky: false, dryRun: false },
+      surface: "test",
+      driver: {
+        observe: async () => obs,
+        act: async (step) => {
+          if (step.ref === "2") throw new Error("stale ref 2");
+          acted.push(step.ref || step.combo);
+          return "ok";
+        },
+      },
+      log: () => {},
+      io: { fetchFn, sleepFn: noSleep },
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(acted, ["1"]);
+  });
+});

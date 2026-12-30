@@ -339,22 +339,23 @@ nothing is kept between calls; `@N` refs are checked against the label and role
 the last `dump` saw. The Accessibility permission belongs to the app that runs
 `mac` (the terminal or agent app); `setup` asks for it once.
 
-`flow` is the driver for the Jev loop in `lib/jev.mjs`: each step reads the app
-once and asks TypeSafe's Jev (~0.3 s) for the next operation and target in one
-request. Jev only chooses among what the dump listed; text comes from
-`--value NAME=TEXT` / `--secret NAME=ENVVAR`. It stops and lists the choices on
-low confidence, BLOCKED, a stuck screen or a risky label (delete, buy, sign
-out: `--allow-risky`), and a goal that ends on a page it can reach directly is
-verified by that page's title. A press the driver refuses as a stale ref (the
-control moved between the read and the press; nothing pressed) re-reads the
-current window and decides again, at most twice per run within the step budget;
-the old ref is never retried.
+`flow` supports two engines:
+- **Vision+AX batch agent (`lib/agent.mjs`, default for any LLM):** takes 1–8 ordered
+  actions per model turn (`click`, `drag`, `type`, `key`, `scroll`, `menu`, `wait`,
+  `zoom`, `look`, `done`, `blocked`), mixing AX/web `@N` refs with 0–1000 window
+  coordinates. Works with any OpenAI-compatible endpoint (`--provider openai|gemini|deepseek|openrouter`,
+  or `DECISION_URL` / `--url` for a gateway or Ollama) and native Anthropic Messages
+  (`--provider anthropic`); always pass `--model` (or `MAC_MODEL` / `DECISION_MODEL`).
+  `--vision auto` (default) attaches a background window `shot` when the AX tree is
+  empty or on `look`/`zoom`; `--vision always` attaches every round; `--vision never`
+  runs text-only AX. Close-up `zoom` crops verify patch staleness before returning;
+  clicks and scrolls run local pixel-diff checks; every step declares an `effect`
+  cross-checked against local risk rules (the model can escalate risk, never clear it).
+- **Jev single-step choice (`lib/jev.mjs`, default when `TYPESAFE_API_KEY`/`TYPESAFE_URL`
+  is set without LLM flags, or `--engine jev`):** asks TypeSafe's Jev (~0.3 s) for one
+  operation and target among observed refs only.
 
 `plan` (`lib/plan.mjs`) is the hybrid on top of both: the plan's steps are
 pressed deterministically and each is verified against what the window actually
 shows; only a mismatch hands control to the Jev loop, and the goal is accepted
 only on the plan's own assertions against a fresh read.
-
-The decision model is pluggable: `TYPESAFE_API_KEY` uses Jev; or set `DECISION_URL`
-(OpenAI-compatible, e.g. a company gateway or local model) + `DECISION_MODEL` to drive
-`flow` with a normal chat model and no Jev key — it still only picks among listed elements.
