@@ -4,7 +4,7 @@ import {
   assessEffect, InvalidPlanError, parseAgentArgs, pruneOldImages,
   resolveEngine, resolveProvider, runAgent, structuralSig, validateBatch,
 } from "../lib/agent.mjs";
-import { makeSolid, makeStriped } from "./helpers.mjs";
+import { makeSolid, makeStriped, sseResponse } from "./helpers.mjs";
 
 const makeObs = (window, items = [], context = []) => ({
   where: { app: "TestApp", window },
@@ -354,26 +354,6 @@ describe("runAgent end-to-end flows", () => {
   });
 
   test("Phase 2: pipelines SSE steps before stream ends and aborts immediately on mid-stream risky step", async () => {
-    const enc = new TextEncoder();
-    const mkSse = (chunks, { signal, onPull } = {}) => {
-      let i = 0;
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers({ "content-type": "text/event-stream" }),
-        body: new ReadableStream({
-          async pull(c) {
-            if (signal?.aborted) { c.error(Object.assign(new Error("aborted"), { name: "AbortError" })); return; }
-            if (i >= chunks.length) { c.close(); return; }
-            const idx = i++;
-            if (onPull) await onPull(idx);
-            if (signal?.aborted) { c.error(Object.assign(new Error("aborted"), { name: "AbortError" })); return; }
-            c.enqueue(enc.encode(chunks[idx]));
-          },
-        }),
-      };
-    };
-
     // 1. Step 1 executes BEFORE chunk 2 (step 2) is pulled from the stream!
     const acted = [];
     let step1DoneBeforeStep2Streamed = false;
@@ -398,7 +378,7 @@ describe("runAgent end-to-end flows", () => {
         fetchFn: async (_u, req) => {
           turn++;
           if (turn === 1) {
-            return mkSse([
+            return sseResponse([
               `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu_1", name: "desktop" } })}\n\n`,
               `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"steps":[{"action":"click","ref":"1","effect":"none"},' } })}\n\n`,
               `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"action":"click","ref":"2","effect":"none"}]}' } })}\n\n`,
@@ -442,7 +422,7 @@ describe("runAgent end-to-end flows", () => {
           sleepFn: noSleep,
           fetchFn: async (_u, req) => {
             req.signal?.addEventListener("abort", () => { aborted = true; });
-            return mkSse([
+            return sseResponse([
               `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu_2", name: "desktop" } })}\n\n`,
               `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"steps":[{"action":"click","ref":"1","effect":"none"},{"action":"click","ref":"2","effect":"none"}]}' } })}\n\n`,
               `event: message_stop\ndata: {"type":"message_stop"}\n\n`,

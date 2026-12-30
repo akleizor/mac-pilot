@@ -1,27 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { StepStreamParser, streamAnthropic, streamOpenAI } from "../lib/stream.mjs";
-
-function sseResponse(events, { onChunk, signal } = {}) {
-  const enc = new TextEncoder();
-  let i = 0;
-  const body = new ReadableStream({
-    async pull(controller) {
-      if (signal?.aborted) { controller.error(Object.assign(new Error("aborted"), { name: "AbortError" })); return; }
-      if (i >= events.length) { controller.close(); return; }
-      const ev = events[i++];
-      if (onChunk) await onChunk(i - 1, ev);
-      if (signal?.aborted) { controller.error(Object.assign(new Error("aborted"), { name: "AbortError" })); return; }
-      controller.enqueue(enc.encode(ev));
-    },
-  });
-  return {
-    ok: true,
-    status: 200,
-    headers: new Headers({ "content-type": "text/event-stream" }),
-    body,
-  };
-}
+import { sseResponse } from "./helpers.mjs";
 
 describe("StepStreamParser incremental JSON step extraction", () => {
   test("extracts steps incrementally across arbitrary 1-byte chunks with escaped strings and braces", () => {
@@ -68,7 +48,7 @@ describe("streamAnthropic and streamOpenAI", () => {
     let step1SeenBeforeChunk2 = false;
     const fetchFn = async (_u, opts) => sseResponse(events, {
       signal: opts.signal,
-      onChunk: (idx) => { if (idx === 2) step1SeenBeforeChunk2 = emitted.length === 1; },
+      onPull: (idx) => { if (idx === 2) step1SeenBeforeChunk2 = emitted.length === 1; },
     });
     const res = await streamAnthropic("https://api.example/v1/messages", {}, { model: "m" }, {
       fetchFn,
