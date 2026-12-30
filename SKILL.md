@@ -341,14 +341,18 @@ the last `dump` saw. The Accessibility permission belongs to the app that runs
 
 `flow` supports two engines:
 - **Vision+AX batch agent (`lib/agent.mjs`, default for any LLM):** takes 1–8 ordered
-  actions per model turn (`click`, `drag`, `type`, `key`, `scroll`, `menu`, `wait`,
+  actions per model turn (`click`, `drag`, `type`, `key`, `scroll`, `menu`,
   `zoom`, `look`, `done`, `blocked`), mixing AX/web `@N` refs with 0–1000 window
   coordinates. Works with any OpenAI-compatible endpoint (`--provider openai|gemini|deepseek|openrouter`,
   or `DECISION_URL` / `--url` for a gateway or Ollama) and native Anthropic Messages
   (`--provider anthropic`); always pass `--model` (or `MAC_MODEL` / `DECISION_MODEL`).
   `--vision auto` (default) attaches a background window `shot` when the AX tree is
   empty or on `look`/`zoom`; `--vision always` attaches every round; `--vision never`
-  runs text-only AX. Close-up `zoom` crops verify patch staleness before returning;
+  runs text-only AX. Uses a persistent `mac-ax serve` pipe (`lib/daemon.mjs`) instead of
+  spawning a driver per call, streams SSE tool-call deltas (`lib/stream.mjs`) to pipeline
+  safe steps as each step closes (`--no-stream` disables), and runs a parallel structural
+  surface watcher that aborts stale inference if the window drifts externally (`--no-watch`
+  disables). Close-up `zoom` crops verify patch staleness before returning;
   clicks and scrolls run local pixel-diff checks; every step declares an `effect`
   cross-checked against local risk rules (the model can escalate risk, never clear it).
 - **Jev single-step choice (`lib/jev.mjs`, default when `TYPESAFE_API_KEY`/`TYPESAFE_URL`

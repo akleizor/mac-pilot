@@ -2,9 +2,9 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   assessEffect, InvalidPlanError, parseAgentArgs, pruneOldImages,
-  resolveEngine, resolveProvider, runAgent, validateBatch,
+  resolveEngine, resolveProvider, runAgent, structuralSig, validateBatch,
 } from "../lib/agent.mjs";
-import { makeSolid, makeStriped } from "./helpers.mjs";
+import { makeSolid, makeStriped, sseResponse } from "./helpers.mjs";
 
 const makeObs = (window, items = [], context = []) => ({
   where: { app: "TestApp", window },
@@ -113,6 +113,7 @@ describe("validateBatch & parseAgentArgs", () => {
     { id: "nested-zoom", args: { steps: [{ action: "zoom", x: 0, y: 0, w: 100, h: 100, effect: "none" }] }, ctx: { ...baseCtx, activeZoom: { region: { x: 0, y: 0, w: 200, h: 200 } } }, pattern: /nested zoom/ },
     { id: "strict-values-blocks-literal", args: { steps: [{ action: "type", ref: "1", text: "abc", effect: "none" }] }, ctx: { ...baseCtx, strictValues: true }, pattern: /strict-values/ },
     { id: "vision-never-blocks-look", args: { steps: [{ action: "look", effect: "none" }] }, ctx: { ...baseCtx, visionMode: "never" }, pattern: /vision never/ },
+    { id: "removed-wait-action", args: { steps: [{ action: "wait", ms: 500, effect: "none" }] }, ctx: baseCtx, pattern: /unknown action/ },
   ]) {
     test(`rejects ${id}`, () => {
       assert.throws(() => validateBatch(args, ctx), (e) => e instanceof InvalidPlanError && pattern.test(e.message));
@@ -350,5 +351,130 @@ describe("runAgent end-to-end flows", () => {
     });
     assert.equal(res.ok, true);
     assert.deepEqual(acted, ["1"]);
+  });
+
+  test("Phase 2: pipelines SSE steps before stream ends and aborts immediately on mid-stream risky step", async () => {
+    // 1. Step 1 executes BEFORE chunk 2 (step 2) is pulled from the stream!
+    const acted = [];
+    let step1DoneBeforeStep2Streamed = false;
+    let turn = 0;
+    const obs1 = makeObs("Prefs", [
+      { ref: "1", role: "Button", label: "Appearance", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "General", kind: "CLICK" },
+    ]);
+    const obs2 = makeObs("General", obs1.items);
+    let obsN = 0;
+    const res = await runAgent({
+      provider: { name: "anthropic", api: "anthropic", url: "https://example.test/v1/messages", key: "k", model: "m" },
+      o: { goal: "Open Appearance then General", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false },
+      surface: "test",
+      driver: {
+        observe: async () => (obsN++ === 0 ? obs1 : obs2),
+        act: async (step) => { acted.push(step.ref); return `clicked ${step.ref}`; },
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          turn++;
+          if (turn === 1) {
+            return sseResponse([
+              `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu_1", name: "desktop" } })}\n\n`,
+              `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"steps":[{"action":"click","ref":"1","effect":"none"},' } })}\n\n`,
+              `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"action":"click","ref":"2","effect":"none"}]}' } })}\n\n`,
+              `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+            ], {
+              signal: req.signal,
+              onPull: async (idx) => {
+                if (idx === 2) {
+                  await new Promise((r) => setImmediate(r));
+                  step1DoneBeforeStep2Streamed = acted.includes("1") && !acted.includes("2");
+                }
+              },
+            });
+          }
+          return anthropicToolReply([{ action: "done", summary: "ok", effect: "none" }]);
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(step1DoneBeforeStep2Streamed, true);
+    assert.deepEqual(acted, ["1", "2"]);
+
+    // 2. Mid-stream risky step aborts HTTP stream and never executes Delete!
+    const riskyActed = [];
+    let aborted = false;
+    const riskyObs = makeObs("Account", [
+      { ref: "1", role: "Button", label: "Next", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "Delete Account", kind: "CLICK" },
+    ]);
+    await assert.rejects(
+      () => runAgent({
+        provider: { name: "anthropic", api: "anthropic", url: "https://example.test/v1/messages", key: "k", model: "m" },
+        o: { goal: "Delete account", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false },
+        surface: "test",
+        driver: {
+          observe: async () => riskyObs,
+          act: async (step) => { riskyActed.push(step.ref); return "ok"; },
+        },
+        log: () => {},
+        io: {
+          sleepFn: noSleep,
+          fetchFn: async (_u, req) => {
+            req.signal?.addEventListener("abort", () => { aborted = true; });
+            return sseResponse([
+              `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu_2", name: "desktop" } })}\n\n`,
+              `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"steps":[{"action":"click","ref":"1","effect":"none"},{"action":"click","ref":"2","effect":"none"}]}' } })}\n\n`,
+              `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+            ], { signal: req.signal });
+          },
+        },
+      }),
+      /risky step 2/,
+    );
+    assert.equal(aborted, true);
+    assert.equal(riskyActed.includes("2"), false);
+  });
+
+  test("Phase 2: parallel watcher aborts stale inference on external drift and ignores volatile values", async () => {
+    const a = makeObs("Clock", [{ ref: "1", role: "TextField", label: "Time", kind: "TYPE_TEXT", value: "12:00:01" }]);
+    const b = makeObs("Clock", [{ ref: "1", role: "TextField", label: "Time", kind: "TYPE_TEXT", value: "12:00:02" }]);
+    assert.equal(structuralSig(a), structuralSig(b));
+
+    const loadingObs = makeObs("Loading", [{ ref: "1", role: "Button", label: "Cancel", kind: "CLICK" }]);
+    const readyObs = makeObs("Ready", [{ ref: "1", role: "Button", label: "Continue", kind: "CLICK" }]);
+    let currentObs = loadingObs;
+    let fetchCalls = 0;
+
+    const res = await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Wait for ready", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false },
+      surface: "test",
+      driver: {
+        observe: async () => currentObs,
+        watchSig: async () => structuralSig(currentObs),
+        act: async () => "ok",
+      },
+      log: () => {},
+      io: {
+        watchIntervalMs: 10,
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          fetchCalls++;
+          if (fetchCalls === 1) {
+            // Simulate external UI change while LLM is still thinking
+            currentObs = readyObs;
+            return await new Promise((_resolve, reject) => {
+              req.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+            });
+          }
+          assert.match(req.body, /Window changed while deciding/);
+          assert.match(req.body, /Continue/);
+          return openaiToolReply([{ action: "done", summary: "saw ready", effect: "none" }]);
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(fetchCalls, 2);
   });
 });
