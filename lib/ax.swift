@@ -25,7 +25,11 @@ struct Item: Codable {
 }
 struct Dump: Codable { var app: String, window: String, items: [Item], context: [String], locked: Bool? = nil, others: [String]? = nil }
 
-func fail(_ msg: String) -> Never { print(msg); exit(1) }
+struct AxFailure: Error { let msg: String }
+var serveOut: [String]? = nil
+var serveStdin: String? = nil
+func emit(_ s: String) { if serveOut != nil { serveOut!.append(s) } else { print(s) } }
+func fail(_ msg: String) throws -> Never { throw AxFailure(msg: msg) }
 
 func clean(_ v: AnyObject?) -> String {
   guard let s = v as? String else { return "" }
@@ -73,8 +77,8 @@ func findApp(_ name: String) -> NSRunningApplication? {
   return NSWorkspace.shared.runningApplications.first { $0.localizedName == name || $0.bundleIdentifier == name }
 }
 
-func appRoot(_ name: String) -> (NSRunningApplication, AXUIElement) {
-  guard let app = findApp(name) else { fail("no running app named \(name)") }
+func appRoot(_ name: String) throws -> (NSRunningApplication, AXUIElement) {
+  guard let app = findApp(name) else { try fail("no running app named \(name)") }
   let root = AXUIElementCreateApplication(app.processIdentifier)
   AXUIElementSetMessagingTimeout(root, 3)
   return (app, root)
@@ -82,10 +86,10 @@ func appRoot(_ name: String) -> (NSRunningApplication, AXUIElement) {
 
 // dialogs such as SecurityAgent's password prompt have no focused or main window.
 // MAC_WINDOW=x,y,w,h picks the window with that frame instead (the agent's own browser window).
-func window(_ root: AXUIElement) -> AXUIElement? {
+func window(_ root: AXUIElement) throws -> AXUIElement? {
   if let want = ProcessInfo.processInfo.environment["MAC_WINDOW"] {
     let n = want.split(separator: ",").compactMap { Double($0) }
-    guard n.count == 4 else { fail("MAC_WINDOW is not x,y,w,h") }
+    guard n.count == 4 else { try fail("MAC_WINDOW is not x,y,w,h") }
     return ((attr(root, "AXWindows") as? [AXUIElement]) ?? []).first { w in
       guard let f = frame(w) else { return false }
       return abs(f.minX - n[0]) < 3 && abs(f.minY - n[1]) < 3 && abs(f.width - n[2]) < 3 && abs(f.height - n[3]) < 3
@@ -97,21 +101,21 @@ func window(_ root: AXUIElement) -> AXUIElement? {
     if let w = all.first(where: { clean(attr($0, "AXTitle")) == want }) { return w }
     let hits = all.filter { clean(attr($0, "AXTitle")).lowercased().contains(want.lowercased()) }
     if hits.count == 1 { return hits[0] }
-    fail(hits.isEmpty ? "no window titled \(want)" : "\(hits.count) windows match \(want)")
+    try fail(hits.isEmpty ? "no window titled \(want)" : "\(hits.count) windows match \(want)")
   }
   return element(attr(root, "AXFocusedWindow")) ?? element(attr(root, "AXMainWindow"))
     ?? (attr(root, "AXWindows") as? [AXUIElement])?.first
 }
 
 // windows: the focused or main window first, then the app's other windows (a prompt or panel)
-func windows(_ root: AXUIElement) -> [AXUIElement] {
-  guard let first = window(root) else { return [] }
+func windows(_ root: AXUIElement) throws -> [AXUIElement] {
+  guard let first = try window(root) else { return [] }
   return [first] + ((attr(root, "AXWindows") as? [AXUIElement]) ?? []).filter { !CFEqual($0, first) }
 }
 
-func read(_ name: String, window pick: AXUIElement? = nil) -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement) {
-  let (app, root) = appRoot(name)
-  guard let win = pick ?? window(root) else { fail("\(app.localizedName ?? name) has no window") }
+func read(_ name: String, window pick: AXUIElement? = nil) throws -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement) {
+  let (app, root) = try appRoot(name)
+  guard let win = try pick ?? window(root) else { try fail("\(app.localizedName ?? name) has no window") }
   var waitForWeb = false
   if sky(app) {
     keepAwake(win)
@@ -167,24 +171,24 @@ func read(_ name: String, window pick: AXUIElement? = nil) -> (NSRunningApplicat
 // target resolves a label (exact, then unique substring) among controls of `kind`,
 // or the @N of the last dump, given as the label and role it had then (`was`),
 // against this fresh read: gone or ambiguous is refused, never guessed.
-func target(_ d: Dump, _ spec: String, kind: String, was: (String, String)?) -> Item {
-  switch find(d, spec, kind: kind, was: was) { case .success(let it): return it; case .failure(let e): fail(e.msg) }
+func target(_ d: Dump, _ spec: String, kind: String, was: (String, String)?) throws -> Item {
+  switch find(d, spec, kind: kind, was: was) { case .success(let it): return it; case .failure(let e): try fail(e.msg) }
 }
 struct Miss: Error { let msg: String }
 
 // resolve finds a label in the main window, then in the app's other windows (a prompt such
 // as 1Password's "Access Requested" is its own window); an @N names the main window only.
-func resolve(_ name: String, _ spec: String, kind: String) -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement, Item) {
+func resolve(_ name: String, _ spec: String, kind: String, was: (String, String)?) throws -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement, Item) {
   var first: Miss?
-  let (_, root) = appRoot(name)
-  for (i, w) in windows(root).enumerated() where i == 0 || was == nil {
-    let (app, d, els, win) = read(name, window: w)
+  let (_, root) = try appRoot(name)
+  for (i, w) in try windows(root).enumerated() where i == 0 || was == nil {
+    let (app, d, els, win) = try read(name, window: w)
     switch find(d, spec, kind: kind, was: was) {
     case .success(let it): return (app, d, els, win, it)
     case .failure(let e): if first == nil { first = e }
     }
   }
-  fail(first?.msg ?? "\(name) has no window")
+  try fail(first?.msg ?? "\(name) has no window")
 }
 
 func find(_ d: Dump, _ spec: String, kind: String, was: (String, String)?) -> Result<Item, Miss> {
@@ -400,11 +404,11 @@ func visible(_ wid: CGWindowID) -> Bool {
   return false
 }
 
-func usable(_ app: NSRunningApplication) {
-  if screenLocked() { fail("the screen is locked: reads still work, but mouse input and screenshots cannot") }
-  if app.isHidden { fail("\(app.localizedName ?? "app") is hidden; unhide it first") }
+func usable(_ app: NSRunningApplication) throws {
+  if screenLocked() { try fail("the screen is locked: reads still work, but mouse input and screenshots cannot") }
+  if app.isHidden { try fail("\(app.localizedName ?? "app") is hidden; unhide it first") }
   guard slPostToPid != nil, slSetField != nil, slSetWindowLocation != nil, slPostRecord != nil, getPSN != nil
-  else { fail("this macOS lacks the SkyLight functions background input needs") }
+  else { try fail("this macOS lacks the SkyLight functions background input needs") }
 }
 
 func record(_ wid: CGWindowID, _ bytes: [Int: UInt8]) -> [UInt8] {
@@ -416,12 +420,12 @@ func record(_ wid: CGWindowID, _ bytes: [Int: UInt8]) -> [UInt8] {
 }
 
 // activeWhile runs body with the app active (and for keys its window key) without raising it.
-func activeWhile(_ app: NSRunningApplication, _ wid: CGWindowID, keys: Bool, settle: useconds_t, _ body: () -> Void) {
-  usable(app)
+func activeWhile(_ app: NSRunningApplication, _ wid: CGWindowID, keys: Bool, settle: useconds_t, _ body: () -> Void) throws {
+  try usable(app)
   let pid = app.processIdentifier
   if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { body(); return }
   var psn = [UInt8](repeating: 0, count: 8)
-  guard psn.withUnsafeMutableBytes({ getPSN!(pid, $0.baseAddress) }) == 0 else { fail("no process serial number for \(pid)") }
+  guard psn.withUnsafeMutableBytes({ getPSN!(pid, $0.baseAddress) }) == 0 else { try fail("no process serial number for \(pid)") }
   let post = { (r: [UInt8]) in _ = psn.withUnsafeBytes { p in r.withUnsafeBufferPointer { slPostRecord!(p.baseAddress, $0.baseAddress) } } }
   post(record(wid, [0x08: 0x0D, 0x8A: 1]))
   usleep(10_000)
@@ -443,12 +447,12 @@ enum Gesture { case click, double, right, drag(to: CGPoint), scroll(dy: Int32, d
 // moved(target), a primer down/up at (-1,-1), then the gesture, every event stamped with
 // the window (SLEventSetIntegerValueField) and posted through SkyLight and the public path.
 // Waits are open-computer-use's calibrated ones (delay scale 0.2): zero waits drop clicks.
-func skyMouse(_ app: NSRunningApplication, _ win: AXUIElement, at local: CGPoint, _ g: Gesture, mods: CGEventFlags = []) {
-  guard let wid = windowID(win), let wf = frame(win) else { fail("no window frame (screen locked?)") }
+func skyMouse(_ app: NSRunningApplication, _ win: AXUIElement, at local: CGPoint, _ g: Gesture, mods: CGEventFlags = []) throws {
+  guard let wid = windowID(win), let wf = frame(win) else { try fail("no window frame (screen locked?)") }
   var ends = [local]
   if case .drag(let to) = g { ends.append(to) }
   for p in ends where !(p.x >= 0 && p.y >= 0 && p.x < wf.width && p.y < wf.height) {
-    fail("\(Int(p.x)),\(Int(p.y)) is outside the \(Int(wf.width))x\(Int(wf.height)) window")
+    try fail("\(Int(p.x)),\(Int(p.y)) is outside the \(Int(wf.width))x\(Int(wf.height)) window")
   }
   let pid = app.processIdentifier, src = CGEventSource(stateID: .hidSystemState)
   let group = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
@@ -472,7 +476,7 @@ func skyMouse(_ app: NSRunningApplication, _ win: AXUIElement, at local: CGPoint
     steps.append((.leftMouseUp, to, 1, 3, 0))
   case .scroll: break
   }
-  activeWhile(app, wid, keys: false, settle: 20_000) {
+  try activeWhile(app, wid, keys: false, settle: 20_000) {
     var prev = local
     let stamp = { (e: CGEvent, w: CGPoint, clicks: Int64, phase: Int64, button: Int64) in
       let ref = Unmanaged.passUnretained(e).toOpaque()
@@ -512,7 +516,7 @@ final class Done: NSObject, SCRecordingOutputDelegate {
   func recordingOutputDidFinishRecording(_ o: SCRecordingOutput) { sem.signal() }
   func recordingOutput(_ o: SCRecordingOutput, didFailWithError e: Error) { error = e; sem.signal() }
 }
-func record(_ wid: CGWindowID, _ url: URL, _ secs: Double) {
+func record(_ wid: CGWindowID, _ url: URL, _ secs: Double) throws {
   let started = DispatchSemaphore(value: 0), done = Done()
   var failure: String?, stream: SCStream?
   Task {
@@ -532,27 +536,27 @@ func record(_ wid: CGWindowID, _ url: URL, _ secs: Double) {
     started.signal()
   }
   started.wait()
-  if let failure { fail(failure) }
+  if let failure { try fail(failure) }
   Thread.sleep(forTimeInterval: secs)
   Task { try? await stream?.stopCapture() }
-  if done.sem.wait(timeout: .now() + 10) == .timedOut { fail("the recording did not finish") }
-  if let e = done.error { fail(e.localizedDescription) }
-  print("recorded \(Int(secs)) s to \(url.path)")
+  if done.sem.wait(timeout: .now() + 10) == .timedOut { try fail("the recording did not finish") }
+  if let e = done.error { try fail(e.localizedDescription) }
+  emit("recorded \(Int(secs)) s to \(url.path)")
 }
 
 // toApp delivers app-targeted keys; a Chromium app drops them unless its window is active and key.
-func toApp(_ app: NSRunningApplication, _ body: () -> Void) {
+func toApp(_ app: NSRunningApplication, _ body: () -> Void) throws {
   guard sky(app) else { return body() }
   let root = AXUIElementCreateApplication(app.processIdentifier)
-  guard let win = window(root), let wid = windowID(win) else { fail("\(app.localizedName ?? "app") has no window for keys") }
-  activeWhile(app, wid, keys: true, settle: 10_000, body)
+  guard let win = try window(root), let wid = windowID(win) else { try fail("\(app.localizedName ?? "app") has no window for keys") }
+  try activeWhile(app, wid, keys: true, settle: 10_000, body)
 }
 
 // inFront is the --front path for what background input cannot reach: macOS password
 // boxes (Passwords, Keychain) and controls missing from Accessibility. It brings the app to
 // the front, refuses unless it really is in front, runs body with HID-level events, then
 // hands the front back to the app that had it.
-func inFront(_ app: NSRunningApplication, _ body: () -> Void) {
+func inFront(_ app: NSRunningApplication, _ body: () throws -> Void) throws {
   let pid = app.processIdentifier, before = NSWorkspace.shared.frontmostApplication
   let isFront = { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
   if !isFront() {
@@ -562,18 +566,19 @@ func inFront(_ app: NSRunningApplication, _ body: () -> Void) {
       Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-b", id]).waitUntilExit()
       for _ in 0..<100 where !isFront() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
     }
-    guard isFront() else { fail("\(app.localizedName ?? "app") did not come to the front; nothing sent") }
+    guard isFront() else { try fail("\(app.localizedName ?? "app") did not come to the front; nothing sent") }
   }
   // the app being front is not enough: its window must be main and key, or keys go nowhere
   let root = AXUIElementCreateApplication(pid)
   AXUIElementSetAttributeValue(root, "AXFrontmost" as CFString, kCFBooleanTrue)
-  if let w = window(root) {
+  if let w = try window(root) {
     AXUIElementPerformAction(w, kAXRaiseAction as CFString)
     AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
     AXUIElementSetAttributeValue(w, kAXFocusedAttribute as CFString, kCFBooleanTrue)
   }
   usleep(400_000) // its key window settles after activation
-  body()
+  var bodyErr: Error?
+  do { try body() } catch { bodyErr = error }
   usleep(300_000)
   if let b = before, b.processIdentifier != pid {
     b.activate()
@@ -581,13 +586,14 @@ func inFront(_ app: NSRunningApplication, _ body: () -> Void) {
       Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-b", id]).waitUntilExit()
     }
   }
+  if let bodyErr { throw bodyErr }
 }
 
 // hidClick clicks a window-local point with a real mouse event, then puts the pointer back.
-func hidClick(_ win: AXUIElement, at local: CGPoint, _ g: Gesture, mods: CGEventFlags = []) {
-  guard let wf = frame(win) else { fail("no window frame (screen locked?)") }
+func hidClick(_ win: AXUIElement, at local: CGPoint, _ g: Gesture, mods: CGEventFlags = []) throws {
+  guard let wf = frame(win) else { try fail("no window frame (screen locked?)") }
   guard local.x >= 0, local.y >= 0, local.x < wf.width, local.y < wf.height else {
-    fail("\(Int(local.x)),\(Int(local.y)) is outside the \(Int(wf.width))x\(Int(wf.height)) window")
+    try fail("\(Int(local.x)),\(Int(local.y)) is outside the \(Int(wf.width))x\(Int(wf.height)) window")
   }
   let p = CGPoint(x: wf.minX + local.x, y: wf.minY + local.y), home = CGEvent(source: nil)?.location
   let src = CGEventSource(stateID: .hidSystemState)
@@ -632,26 +638,26 @@ func shortcut(_ app: NSRunningApplication, _ combo: String) -> Bool {
 }
 
 // shot captures one window's backing store, even covered or on another Desktop (needs Screen Recording).
-func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) {
-  if screenLocked() { fail("the screen is locked: screenshots cannot work") }
-  guard var wid = windowID(win), let slConnection, let slCapture else { fail("window capture is unavailable") }
+func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) throws {
+  if screenLocked() { try fail("the screen is locked: screenshots cannot work") }
+  guard var wid = windowID(win), let slConnection, let slCapture else { try fail("window capture is unavailable") }
   guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0
-  else { fail("capture returned nothing: grant Screen Recording to the app running mac") }
+  else { try fail("capture returned nothing: grant Screen Recording to the app running mac") }
   let img = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CGImage.self)
   guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)
-  else { fail("cannot write \(path)") }
+  else { try fail("cannot write \(path)") }
   CGImageDestinationAddImage(dest, img, nil)
-  guard CGImageDestinationFinalize(dest) else { fail("cannot write \(path)") }
+  guard CGImageDestinationFinalize(dest) else { try fail("cannot write \(path)") }
   let w = frame(win)?.size ?? .zero
-  print("saved \(img.width)x\(img.height) \(path) (window \(Int(w.width))x\(Int(w.height)) points)")
+  emit("saved \(img.width)x\(img.height) \(path) (window \(Int(w.width))x\(Int(w.height)) points)")
 }
 
 // ocr reads apps with no AX tree (WeChat 4.x): it captures the app's on-screen windows,
 // runs on-device Vision text recognition, and prints each line's centre in points local
 // to the target window (popups such as a search dropdown included), ready for click --at.
-func ocr(_ app: NSRunningApplication, _ win: AXUIElement) {
-  if screenLocked() { fail("the screen is locked: capture cannot work") }
-  guard let wf = frame(win), let main = windowID(win), let slConnection, let slCapture else { fail("window capture is unavailable") }
+func ocr(_ app: NSRunningApplication, _ win: AXUIElement) throws {
+  if screenLocked() { try fail("the screen is locked: capture cannot work") }
+  guard let wf = frame(win), let main = windowID(win), let slConnection, let slCapture else { try fail("window capture is unavailable") }
   let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
   // the target first, then the app's other windows that overlap it, front to back, any
   // layer: a search dropdown or menu floats above the normal layer (WeChat's is layer 3)
@@ -667,7 +673,7 @@ func ocr(_ app: NSRunningApplication, _ win: AXUIElement) {
   for (i, (id, r)) in wins.enumerated() {
     var wid = id
     guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0 else {
-      if i == 0 { fail("capture returned nothing: grant Screen Recording to the app running mac") }
+      if i == 0 { try fail("capture returned nothing: grant Screen Recording to the app running mac") }
       continue
     }
     let img = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CGImage.self)
@@ -682,18 +688,18 @@ func ocr(_ app: NSRunningApplication, _ win: AXUIElement) {
       return "\(x),\(y)\t\(t)"
     }
     if lines.isEmpty { continue }
-    if i > 0 { print("-- another window of the app, over the target (same coordinates):") }
-    lines.forEach { print($0) }; any = true
+    if i > 0 { emit("-- another window of the app, over the target (same coordinates):") }
+    lines.forEach { emit($0) }; any = true
   }
-  if !any { print("(no text found)") }
+  if !any { emit("(no text found)") }
 }
 
 // ---------- actions ----------
 // press clicks a control: an AX press for native controls, the SkyLight click at its centre for Chromium ones.
-func press(_ app: NSRunningApplication, _ win: AXUIElement, _ el: AXUIElement) {
+func press(_ app: NSRunningApplication, _ win: AXUIElement, _ el: AXUIElement) throws {
   if sky(app) || inWeb(el) {
-    guard let f = frame(el), let wf = frame(win) else { fail("the control has no frame (screen locked?)") }
-    return skyMouse(app, win, at: CGPoint(x: f.midX - wf.minX, y: f.midY - wf.minY), .click)
+    guard let f = frame(el), let wf = frame(win) else { try fail("the control has no frame (screen locked?)") }
+    return try skyMouse(app, win, at: CGPoint(x: f.midX - wf.minX, y: f.midY - wf.minY), .click)
   }
   var names: CFArray?
   AXUIElementCopyActionNames(el, &names)
@@ -706,20 +712,20 @@ func setValue(_ el: AXUIElement, _ text: String) -> Bool {
   return AXUIElementSetAttributeValue(el, "AXValue" as CFString, text as CFString) == .success
 }
 
-func menu(_ name: String, _ path: String) {
-  let (_, root) = appRoot(name)
-  guard var cur = element(attr(root, "AXMenuBar")) else { fail("\(name) has no menu bar") }
+func menu(_ name: String, _ path: String) throws {
+  let (_, root) = try appRoot(name)
+  guard var cur = element(attr(root, "AXMenuBar")) else { try fail("\(name) has no menu bar") }
   for part in path.split(separator: ">").map({ $0.trimmingCharacters(in: .whitespaces) }) {
     var kids = children(cur)
     if clean(attr(cur, "AXRole")) != "AXMenuBar" { // an item's entries sit in its AXMenu child
       kids = kids.first { clean(attr($0, "AXRole")) == "AXMenu" }.map(children) ?? []
     }
-    guard let next = kids.first(where: { clean(attr($0, "AXTitle")) == part }) else { fail("no enabled menu item \(path)") }
+    guard let next = kids.first(where: { clean(attr($0, "AXTitle")) == part }) else { try fail("no enabled menu item \(path)") }
     cur = next
   }
-  if (attr(cur, "AXEnabled") as? Bool) == false { fail("no enabled menu item \(path)") }
+  if (attr(cur, "AXEnabled") as? Bool) == false { try fail("no enabled menu item \(path)") }
   AXUIElementPerformAction(cur, "AXPress" as CFString)
-  print("chose \(path)")
+  emit("chose \(path)")
 }
 
 // apps lists running apps that have a window, so a dialog's owner
@@ -736,7 +742,7 @@ func apps() {
     let row = "\(all[i].localizedName ?? "-") | \(all[i].bundleIdentifier ?? "-") | \(titles)"
     lock.lock(); rows[i] = row; lock.unlock()
   }
-  print(rows.compactMap { $0 }.sorted().joined(separator: "\n"))
+  emit(rows.compactMap { $0 }.sorted().joined(separator: "\n"))
 }
 
 // ---------- command line ----------
@@ -772,250 +778,292 @@ func watchPrompts() -> Never {
 }
 
 var args = Array(CommandLine.arguments.dropFirst())
-func take(_ flag: String, count: Int = 1) -> [String]? {
-  guard let i = args.firstIndex(of: flag), i + count < args.count else { return nil }
-  let v = Array(args[(i + 1)...(i + count)])
-  args.removeSubrange(i...(i + count))
-  return v
+func stdinText() -> String {
+  if let s = serveStdin { return s }
+  return String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8) ?? ""
 }
-func stdinText() -> String { String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8) ?? "" }
 
 // a busy app answers within 3 s or the call fails, instead of blocking for the system default
 AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 3)
-let cmd = args.isEmpty ? "" : args.removeFirst()
-if cmd == "watch" { watchPrompts() }  // never returns
-if cmd == "trusted" {
-  let prompt = args.contains("--prompt")
-  print(AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary) ? "granted" : "not granted")
-  exit(0)
-}
-if cmd == "running" { // "up" only with a window to work in: a running app with none needs a launch to reopen one
-  let a = args.first.flatMap(findApp)
-  print(a.map { !((attr(AXUIElementCreateApplication($0.processIdentifier), "AXWindows") as? [AXUIElement]) ?? []).isEmpty } == true ? "up" : "down"); exit(0)
-}
-if cmd == "launch", !args.isEmpty { // launch APP [extra open arguments]
-  // Most apps activate themselves when they open a window, `open -g` or not. Watch the front
-  // every 10 ms and hand it straight back to the app the user was in.
-  let before = NSWorkspace.shared.frontmostApplication
-  let old = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
-  let p = Process()
-  p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-  // --app takes a bundle id too: `open -a` knows only names, `open -b` knows ids
-  let byId = NSWorkspace.shared.urlForApplication(withBundleIdentifier: args[0]) != nil
-  p.arguments = ["-g", byId ? "-b" : "-a", args[0]] + args.dropFirst()
-  // the app keeps this environment for life: start it with the Dock's, not the calling agent's
-  let env = ProcessInfo.processInfo.environment
-  p.environment = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "SSH_AUTH_SOCK", "__CF_USER_TEXT_ENCODING"]
-    .reduce(into: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]) { $0[$1] = env[$1] }
-  do { try p.run() } catch { fail("cannot launch \(args[0])") }
-  var up: Date?
-  for _ in 0..<800 { // 8 s
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
-    if !p.isRunning, p.terminationStatus != 0 { fail("cannot launch \(args[0]): open found no such app") }
-    // any change of front in these 1.5 s is the launch (`open -a "Visual Studio Code"` runs as "Code")
-    if let b = before, let f = NSWorkspace.shared.frontmostApplication, f != b {
-      b.activate()
-      if NSWorkspace.shared.frontmostApplication != b, let id = b.bundleIdentifier { // activate() often fails from a background process
-        Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-b", id]).waitUntilExit()
+
+func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
+  var args = rawArgs
+  func take(_ flag: String, count: Int = 1) -> [String]? {
+    guard let i = args.firstIndex(of: flag), i + count < args.count else { return nil }
+    let v = Array(args[(i + 1)...(i + count)])
+    args.removeSubrange(i...(i + count))
+    return v
+  }
+  if cmd == "trusted" {
+    let prompt = args.contains("--prompt")
+    emit(AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary) ? "granted" : "not granted")
+    return
+  }
+  if cmd == "running" { // "up" only with a window to work in: a running app with none needs a launch to reopen one
+    let a = args.first.flatMap(findApp)
+    emit(a.map { !((attr(AXUIElementCreateApplication($0.processIdentifier), "AXWindows") as? [AXUIElement]) ?? []).isEmpty } == true ? "up" : "down")
+    return
+  }
+  if cmd == "launch", !args.isEmpty { // launch APP [extra open arguments]
+    let before = NSWorkspace.shared.frontmostApplication
+    let old = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    let byId = NSWorkspace.shared.urlForApplication(withBundleIdentifier: args[0]) != nil
+    p.arguments = ["-g", byId ? "-b" : "-a", args[0]] + args.dropFirst()
+    let env = ProcessInfo.processInfo.environment
+    p.environment = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "SSH_AUTH_SOCK", "__CF_USER_TEXT_ENCODING"]
+      .reduce(into: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]) { $0[$1] = env[$1] }
+    do { try p.run() } catch { try fail("cannot launch \(args[0])") }
+    var up: Date?
+    for _ in 0..<800 { // 8 s
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      if !p.isRunning, p.terminationStatus != 0 { try fail("cannot launch \(args[0]): open found no such app") }
+      if let b = before, let f = NSWorkspace.shared.frontmostApplication, f != b {
+        b.activate()
+        if NSWorkspace.shared.frontmostApplication != b, let id = b.bundleIdentifier {
+          Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-b", id]).waitUntilExit()
+        }
+      }
+      let launched = NSWorkspace.shared.runningApplications.filter { $0.localizedName == args[0] || $0.bundleIdentifier == args[0] || !old.contains($0.processIdentifier) }
+      if up == nil, launched.contains(where: { !((attr(AXUIElementCreateApplication($0.processIdentifier), "AXWindows") as? [AXUIElement]) ?? []).isEmpty }) { up = Date() }
+      if let u = up, Date().timeIntervalSince(u) > 1.5 { break }
+    }
+    emit(up == nil ? "down" : "up")
+    return
+  }
+  if cmd == "behind", !args.isEmpty { // behind CMD ARGS: run it, and hand back the front if it takes it
+    let before = NSWorkspace.shared.frontmostApplication
+    let p = Process(), out = Pipe()
+    p.executableURL = URL(fileURLWithPath: args[0]); p.arguments = Array(args.dropFirst()); p.standardOutput = out
+    do { try p.run() } catch { try fail("cannot run \(args[0])") }
+    var ended: Date?
+    for _ in 0..<1000 { // 10 s
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      if let b = before, let f = NSWorkspace.shared.frontmostApplication, f != b {
+        b.activate()
+        if NSWorkspace.shared.frontmostApplication != b, let id = b.bundleIdentifier {
+          Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-b", id]).waitUntilExit()
+        }
+      }
+      if ended == nil, !p.isRunning { ended = Date() }
+      if let e = ended, Date().timeIntervalSince(e) > 1 { break }
+    }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    if serveOut != nil { emit(String(data: data, encoding: .utf8) ?? "") }
+    else { FileHandle.standardOutput.write(data); exit(p.isRunning ? 1 : p.terminationStatus) }
+    if p.isRunning || p.terminationStatus != 0 { try fail("behind command failed") }
+    return
+  }
+  if cmd == "awake", args.count == 1 { // keep a browser's pages running at full speed (see keepAwake)
+    let (app, root) = try appRoot(args[0])
+    if app.isHidden { app.unhide(); for _ in 0..<50 where app.isHidden { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) } }
+    if sky(app), let win = try window(root) { keepAwake(win) }
+    return
+  }
+  if cmd == "front" { emit(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""); return }
+  if !AXIsProcessTrusted() {
+    try fail("Accessibility is not granted to the app running mac; run mac setup")
+  }
+  let was = take("--was", count: 2).map { ($0[0], $0[1]) }
+  func pt(_ v: [String]?) throws -> CGPoint? {
+    guard let v else { return nil }
+    let n = v[0].split(separator: ",").compactMap { Double($0) }
+    if n.count != 2 { try fail("\(v[0]) is not X,Y") }
+    return CGPoint(x: n[0], y: n[1])
+  }
+  let at = try pt(take("--at")), to = try pt(take("--to"))
+  let lines = take("--lines").flatMap { Int32($0[0]) } ?? 5
+  let right = args.contains("--right"), double = args.contains("--double")
+  let front = args.contains("--front") // real input with the app in front: see inFront
+  let submit = args.contains("--submit") // type --front: press Return after the text
+  args.removeAll { $0 == "--right" || $0 == "--double" || $0 == "--front" || $0 == "--submit" }
+  let gesture: Gesture = right ? .right : double ? .double : .click
+  var mods = CGEventFlags() // --mods cmd+shift on click and drag
+  for m in (take("--mods")?[0] ?? "").lowercased().split(separator: "+") {
+    guard let f = MODS[String(m)] else { try fail("unknown modifier \(m)") }
+    mods.insert(f)
+  }
+
+  // centre resolves a target (label or @N) to its window-local centre point.
+  func centre(_ app: String, _ spec: String, kind: String) throws -> (NSRunningApplication, AXUIElement, CGPoint, Item) {
+    let (a, _, els, win, it) = try resolve(app, spec, kind: kind, was: was)
+    guard let f = frame(els[Int(it.ref)! - 1]), let wf = frame(win) else { try fail("\(spec) has no frame (screen locked?)") }
+    return (a, win, CGPoint(x: f.midX - wf.minX, y: f.midY - wf.minY), it)
+  }
+  func appWindow(_ app: String) throws -> (NSRunningApplication, AXUIElement) {
+    let (a, root) = try appRoot(app)
+    guard let win = try window(root) else { try fail("\(app) has no window") }
+    if sky(a) { keepAwake(win) }
+    return (a, win)
+  }
+  let keys = args.contains("--keys")
+  args.removeAll { $0 == "--keys" }
+
+  switch (cmd, args.count) {
+  case ("apps", _): apps()
+  case ("path", 1):
+    guard let u = findApp(args[0])?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: args[0])
+      ?? NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: "/Applications/\(args[0]).app")) else { try fail("no app named \(args[0])") }
+    emit(u.path)
+  case ("pid", 1):
+    guard let a = findApp(args[0]) else { try fail("no running app named \(args[0])") }
+    emit(String(a.processIdentifier))
+  case ("dump", 1):
+    var (app, d, _, win) = try read(args[0])
+    let others = ((attr(AXUIElementCreateApplication(app.processIdentifier), "AXWindows") as? [AXUIElement]) ?? [])
+      .filter { !CFEqual($0, win) }.map { clean(attr($0, "AXTitle")) }.filter { !$0.isEmpty }
+    if !others.isEmpty { d.others = others }
+    emit(String(data: try! JSONEncoder().encode(d), encoding: .utf8)!)
+  case ("click", 1):
+    guard let at else { try fail("click needs a target, or --at X,Y (window-local points)") }
+    let (app, win) = try appWindow(args[0])
+    if front { try inFront(app) { try hidClick(win, at: at, gesture, mods: mods) } }
+    else { try skyMouse(app, win, at: at, gesture, mods: mods) }
+    emit("\(right ? "right-" : double ? "double-" : "")clicked at \(Int(at.x)),\(Int(at.y))")
+  case ("click", 2) where front:
+    let (app, win, p, it) = try centre(args[0], args[1], kind: "CLICK")
+    try inFront(app) { try hidClick(win, at: p, gesture, mods: mods) }
+    emit("\(right ? "right-" : double ? "double-" : "")clicked \(it.role) \"\(it.label)\" (in front)")
+  case ("click", 2) where right || double || !mods.isEmpty:
+    let (app, win, p, it) = try centre(args[0], args[1], kind: "CLICK")
+    try skyMouse(app, win, at: p, gesture, mods: mods)
+    emit("\(right ? "right-" : double ? "double-" : "")clicked \(it.role) \"\(it.label)\"")
+  case ("drag", 1):
+    guard let at, let to else { try fail("drag needs --at X,Y --to X,Y (window-local points)") }
+    let (app, win) = try appWindow(args[0])
+    try skyMouse(app, win, at: at, .drag(to: to), mods: mods)
+    emit("dragged \(Int(at.x)),\(Int(at.y)) to \(Int(to.x)),\(Int(to.y))")
+  case ("scroll", 2), ("scroll", 3):
+    let dir = args[1]
+    guard ["up", "down", "left", "right"].contains(dir) else { try fail("scroll up|down|left|right") }
+    if args.count == 3 {
+      let (_, d, els, _) = try read(args[0])
+      let it = try target(d, args[2], kind: "CLICK", was: was)
+      var names: CFArray?
+      AXUIElementCopyActionNames(els[Int(it.ref)! - 1], &names)
+      if ((names as? [String]) ?? []).contains("AXScrollToVisible") {
+        AXUIElementPerformAction(els[Int(it.ref)! - 1], "AXScrollToVisible" as CFString)
+        emit("scrolled \(it.role) \"\(it.label)\" into view"); return
       }
     }
-    let launched = NSWorkspace.shared.runningApplications.filter { $0.localizedName == args[0] || $0.bundleIdentifier == args[0] || !old.contains($0.processIdentifier) }
-    if up == nil, launched.contains(where: { !((attr(AXUIElementCreateApplication($0.processIdentifier), "AXWindows") as? [AXUIElement]) ?? []).isEmpty }) { up = Date() }
-    if let u = up, Date().timeIntervalSince(u) > 1.5 { break } // apps take the front a moment after their first window
-  }
-  print(up == nil ? "down" : "up"); exit(0)
-}
-if cmd == "behind", !args.isEmpty { // behind CMD ARGS: run it, and hand back the front if it takes it
-  let before = NSWorkspace.shared.frontmostApplication
-  let p = Process(), out = Pipe()
-  p.executableURL = URL(fileURLWithPath: args[0]); p.arguments = Array(args.dropFirst()); p.standardOutput = out
-  do { try p.run() } catch { fail("cannot run \(args[0])") }
-  var ended: Date?
-  for _ in 0..<1000 { // 10 s
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
-    if let b = before, let f = NSWorkspace.shared.frontmostApplication, f != b {
-      b.activate()
-      if NSWorkspace.shared.frontmostApplication != b, let id = b.bundleIdentifier {
-        Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-b", id]).waitUntilExit()
-      }
+    let (app, win, p): (NSRunningApplication, AXUIElement, CGPoint)
+    if args.count == 3 { let c = try centre(args[0], args[2], kind: "CLICK"); (app, win, p) = (c.0, c.1, c.2) }
+    else {
+      (app, win) = try appWindow(args[0])
+      guard let f = frame(win) else { try fail("no window frame (screen locked?)") }
+      p = at ?? CGPoint(x: f.width / 2, y: f.height / 2)
     }
-    if ended == nil, !p.isRunning { ended = Date() }
-    if let e = ended, Date().timeIntervalSince(e) > 1 { break } // an app takes the front a moment after its window opens
-  }
-  FileHandle.standardOutput.write(out.fileHandleForReading.readDataToEndOfFile())
-  exit(p.isRunning ? 1 : p.terminationStatus)
-}
-if cmd == "awake", args.count == 1 { // keep a browser's pages running at full speed (see keepAwake)
-  let (app, root) = appRoot(args[0])
-  // a hidden app (cmd+H) has no window on screen, so every page reports hidden and is throttled:
-  // unhide puts its windows back where they were without making it the front app
-  if app.isHidden { app.unhide(); for _ in 0..<50 where app.isHidden { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) } }
-  if sky(app), let win = window(root) { keepAwake(win) }
-  exit(0)
-}
-if cmd == "front" { print(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""); exit(0) }
-if !AXIsProcessTrusted() {
-  fail("Accessibility is not granted to the app running mac; run mac setup")
-}
-let was = take("--was", count: 2).map { ($0[0], $0[1]) }
-func pt(_ v: [String]?) -> CGPoint? {
-  guard let v else { return nil }
-  let n = v[0].split(separator: ",").compactMap { Double($0) }
-  if n.count != 2 { fail("\(v[0]) is not X,Y") }
-  return CGPoint(x: n[0], y: n[1])
-}
-let at = pt(take("--at")), to = pt(take("--to"))
-let lines = take("--lines").flatMap { Int32($0[0]) } ?? 5
-let right = args.contains("--right"), double = args.contains("--double")
-let front = args.contains("--front") // real input with the app in front: see inFront
-let submit = args.contains("--submit") // type --front: press Return after the text
-args.removeAll { $0 == "--right" || $0 == "--double" || $0 == "--front" || $0 == "--submit" }
-let gesture: Gesture = right ? .right : double ? .double : .click
-var mods = CGEventFlags() // --mods cmd+shift on click and drag
-for m in (take("--mods")?[0] ?? "").lowercased().split(separator: "+") {
-  guard let f = MODS[String(m)] else { fail("unknown modifier \(m)") }
-  mods.insert(f)
-}
-
-// centre resolves a target (label or @N) to its window-local centre point.
-func centre(_ app: String, _ spec: String, kind: String) -> (NSRunningApplication, AXUIElement, CGPoint, Item) {
-  let (a, _, els, win, it) = resolve(app, spec, kind: kind)
-  guard let f = frame(els[Int(it.ref)! - 1]), let wf = frame(win) else { fail("\(spec) has no frame (screen locked?)") }
-  return (a, win, CGPoint(x: f.midX - wf.minX, y: f.midY - wf.minY), it)
-}
-func appWindow(_ app: String) -> (NSRunningApplication, AXUIElement) {
-  let (a, root) = appRoot(app)
-  guard let win = window(root) else { fail("\(app) has no window") }
-  if sky(a) { keepAwake(win) }
-  return (a, win)
-}
-let keys = args.contains("--keys")
-args.removeAll { $0 == "--keys" }
-
-switch (cmd, args.count) {
-case ("apps", _): apps()
-case ("path", 1): // the app's bundle, running or not, for the other ways in (AppleScript, URL schemes, CLIs)
-  guard let u = findApp(args[0])?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: args[0])
-    ?? NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: "/Applications/\(args[0]).app")) else { fail("no app named \(args[0])") }
-  print(u.path)
-case ("pid", 1): // the one identity behind a name, bundle id or pid, for the action lease
-  guard let a = findApp(args[0]) else { fail("no running app named \(args[0])") }
-  print(a.processIdentifier)
-case ("dump", 1):
-  var (app, d, _, win) = read(args[0])
-  // name the app's other windows (a prompt, a panel): `click LABEL` reaches them, `--window` dumps one
-  let others = ((attr(AXUIElementCreateApplication(app.processIdentifier), "AXWindows") as? [AXUIElement]) ?? [])
-    .filter { !CFEqual($0, win) }.map { clean(attr($0, "AXTitle")) }.filter { !$0.isEmpty }
-  if !others.isEmpty { d.others = others }
-  print(String(data: try! JSONEncoder().encode(d), encoding: .utf8)!)
-case ("click", 1): // canvases (charts, maps) have no controls: a window-local point, then confirm with shot
-  guard let at else { fail("click needs a target, or --at X,Y (window-local points)") }
-  let (app, win) = appWindow(args[0])
-  if front { inFront(app) { hidClick(win, at: at, gesture, mods: mods) } }
-  else { skyMouse(app, win, at: at, gesture, mods: mods) }
-  print("\(right ? "right-" : double ? "double-" : "")clicked at \(Int(at.x)),\(Int(at.y))")
-case ("click", 2) where front: // a control background presses don't reach: a real click at its centre
-  let (app, win, p, it) = centre(args[0], args[1], kind: "CLICK")
-  inFront(app) { hidClick(win, at: p, gesture, mods: mods) }
-  print("\(right ? "right-" : double ? "double-" : "")clicked \(it.role) \"\(it.label)\" (in front)")
-case ("click", 2) where right || double || !mods.isEmpty: // AX has no right, double or modified press: the gesture at the control's centre
-  let (app, win, p, it) = centre(args[0], args[1], kind: "CLICK")
-  skyMouse(app, win, at: p, gesture, mods: mods)
-  print("\(right ? "right-" : double ? "double-" : "")clicked \(it.role) \"\(it.label)\"")
-case ("drag", 1):
-  guard let at, let to else { fail("drag needs --at X,Y --to X,Y (window-local points)") }
-  let (app, win) = appWindow(args[0])
-  skyMouse(app, win, at: at, .drag(to: to), mods: mods)
-  print("dragged \(Int(at.x)),\(Int(at.y)) to \(Int(to.x)),\(Int(to.y))")
-case ("scroll", 2), ("scroll", 3): // scroll APP up|down|left|right [TARGET], --lines N (default 5)
-  let dir = args[1]
-  guard ["up", "down", "left", "right"].contains(dir) else { fail("scroll up|down|left|right") }
-  if args.count == 3 { // bring a control into view: an AX action, so it works on any app in the background
-    let (_, d, els, _) = read(args[0])
-    let it = target(d, args[2], kind: "CLICK", was: was)
-    var names: CFArray?
-    AXUIElementCopyActionNames(els[Int(it.ref)! - 1], &names)
-    if ((names as? [String]) ?? []).contains("AXScrollToVisible") {
-      AXUIElementPerformAction(els[Int(it.ref)! - 1], "AXScrollToVisible" as CFString)
-      print("scrolled \(it.role) \"\(it.label)\" into view"); exit(0)
+    if sky(app), at == nil, args.count == 2 {
+      try toApp(app) { for _ in 0..<lines { _ = keyStroke(dir, pid: app.processIdentifier); usleep(5_000) } }
+      emit("scrolled \(dir) \(lines) lines (arrow keys)"); return
     }
-  }
-  let (app, win, p): (NSRunningApplication, AXUIElement, CGPoint)
-  if args.count == 3 { let c = centre(args[0], args[2], kind: "CLICK"); (app, win, p) = (c.0, c.1, c.2) }
-  else {
-    (app, win) = appWindow(args[0])
-    guard let f = frame(win) else { fail("no window frame (screen locked?)") }
-    p = at ?? CGPoint(x: f.width / 2, y: f.height / 2)
-  }
-  if sky(app), at == nil, args.count == 2 {
-    // a background Chromium page ignores synthetic wheel events; arrow keys scroll its focused scroller
-    toApp(app) { for _ in 0..<lines { _ = keyStroke(dir, pid: app.processIdentifier); usleep(5_000) } }
-    print("scrolled \(dir) \(lines) lines (arrow keys)"); exit(0)
-  }
-  let n = dir == "up" || dir == "left" ? lines : -lines
-  skyMouse(app, win, at: p, dir == "up" || dir == "down" ? .scroll(dy: n, dx: 0) : .scroll(dy: 0, dx: n))
-  print("scrolled \(dir) \(lines) lines at \(Int(p.x)),\(Int(p.y))")
-case ("record", 3): // record APP FILE.mov SECONDS: one window, even covered (ScreenCaptureKit)
-  let (_, win) = appWindow(args[0])
-  guard let wid = windowID(win), let secs = Double(args[2]) else { fail("record APP FILE.mov SECONDS") }
-  record(wid, URL(fileURLWithPath: args[1]), secs)
-case ("shot", 2):
-  let (app, root) = appRoot(args[0])
-  guard let win = window(root) else { fail("\(args[0]) has no window") }
-  shot(app, win, args[1])
-case ("ocr", 1):
-  let (app, root) = appRoot(args[0])
-  guard let win = window(root) else { fail("\(args[0]) has no window") }
-  ocr(app, win)
-case ("click", 2):
-  let (app, _, els, win, it) = resolve(args[0], args[1], kind: "CLICK")
-  press(app, win, els[Int(it.ref)! - 1])
-  print("clicked \(it.role) \"\(it.label)\"")
-case ("type", 1): // type into whatever has focus in APP (e.g. after click --at on a canvas or empty-AX app)
-  let (app, _) = appRoot(args[0])
-  let text = stdinText()
-  if front { inFront(app) { typeText(text, pid: nil); if submit { usleep(100_000); _ = keyStroke("return", pid: nil) } } }
-  else { toApp(app) { typeText(text, pid: app.processIdentifier) } }
-  print("typed into \(args[0])")
-case ("type", 2): // the text arrives on stdin, never on a command line
-  let (app, _, els, _, it) = resolve(args[0], args[1], kind: "TYPE_TEXT")
-  let el = els[Int(it.ref)! - 1], text = stdinText()
-  if front {
-    // macOS password boxes take only real keys, typed into the focused field of the front app
-    inFront(app) {
-      AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-      _ = keyStroke("cmd+a", pid: nil); _ = keyStroke("delete", pid: nil)
-      typeText(text, pid: nil)
-      if submit { usleep(100_000); _ = keyStroke("return", pid: nil) } // same front session: a second call loses the field
-    }
-  } else if keys {
-    // Apple's sign-in sheets are drawn by another process and ignore an AX value and
-    // app-targeted keys; global keys go wherever focus is, so the app must be in front.
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    else { fail("\(args[0]) is not in front; keys not sent") }
-    _ = setValue(el, "")
-    typeText(text, pid: nil)
-  } else if !setValue(el, text) { toApp(app) { typeText(text, pid: app.processIdentifier) } } // some web views refuse a value
-  print("typed into \(it.role) \"\(it.label)\"")
-case ("act", 3): // flow: act APP REF OP --was LABEL ROLE; the ref must still name the same control
-  let (app, d, els, win) = read(args[0])
-  if args[2] == "PRESS_ENTER" { toApp(app) { _ = keyStroke("return", pid: app.processIdentifier) }; print("ok"); exit(0) }
-  guard let n = Int(args[1]), n >= 1, n <= d.items.count, let (label, role) = was,
-        d.items[n - 1].label == label, d.items[n - 1].role == role
-  else { fail("stale ref \(args[1])") }
-  if args[2] == "TYPE_TEXT" {
+    let n = dir == "up" || dir == "left" ? lines : -lines
+    try skyMouse(app, win, at: p, dir == "up" || dir == "down" ? .scroll(dy: n, dx: 0) : .scroll(dy: 0, dx: n))
+    emit("scrolled \(dir) \(lines) lines at \(Int(p.x)),\(Int(p.y))")
+  case ("record", 3):
+    let (_, win) = try appWindow(args[0])
+    guard let wid = windowID(win), let secs = Double(args[2]) else { try fail("record APP FILE.mov SECONDS") }
+    try record(wid, URL(fileURLWithPath: args[1]), secs)
+  case ("shot", 2):
+    let (app, root) = try appRoot(args[0])
+    guard let win = try window(root) else { try fail("\(args[0]) has no window") }
+    try shot(app, win, args[1])
+  case ("ocr", 1):
+    let (app, root) = try appRoot(args[0])
+    guard let win = try window(root) else { try fail("\(args[0]) has no window") }
+    try ocr(app, win)
+  case ("click", 2):
+    let (app, _, els, win, it) = try resolve(args[0], args[1], kind: "CLICK", was: was)
+    try press(app, win, els[Int(it.ref)! - 1])
+    emit("clicked \(it.role) \"\(it.label)\"")
+  case ("type", 1):
+    let (app, _) = try appRoot(args[0])
     let text = stdinText()
-    if !setValue(els[n - 1], text) { toApp(app) { typeText(text, pid: app.processIdentifier) } }
-  } else { press(app, win, els[n - 1]) }
-  print("ok")
-case ("key", 2):
-  let (app, _) = appRoot(args[0])
-  var known = true
-  if front { inFront(app) { known = keyStroke(args[1], pid: nil) } }
-  else if !(sky(app) && shortcut(app, args[1])) { toApp(app) { known = keyStroke(args[1], pid: app.processIdentifier) } }
-  guard known else { fail("unknown key in \(args[1])") }
-  print("pressed \(args[1])")
-case ("menu", 2): menu(args[0], args[1])
-default:
-  fail("usage: mac-ax dump|click|drag|scroll|type|act|key|menu|shot|ocr APP ... | apps | running APP | front | trusted [--prompt]")
+    if front { try inFront(app) { typeText(text, pid: nil); if submit { usleep(100_000); _ = keyStroke("return", pid: nil) } } }
+    else { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
+    emit("typed into \(args[0])")
+  case ("type", 2):
+    let (app, _, els, _, it) = try resolve(args[0], args[1], kind: "TYPE_TEXT", was: was)
+    let el = els[Int(it.ref)! - 1], text = stdinText()
+    if front {
+      try inFront(app) {
+        AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = keyStroke("cmd+a", pid: nil); _ = keyStroke("delete", pid: nil)
+        typeText(text, pid: nil)
+        if submit { usleep(100_000); _ = keyStroke("return", pid: nil) }
+      }
+    } else if keys {
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+      else { try fail("\(args[0]) is not in front; keys not sent") }
+      _ = setValue(el, "")
+      typeText(text, pid: nil)
+    } else if !setValue(el, text) { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
+    emit("typed into \(it.role) \"\(it.label)\"")
+  case ("act", 3):
+    let (app, d, els, win) = try read(args[0])
+    if args[2] == "PRESS_ENTER" { try toApp(app) { _ = keyStroke("return", pid: app.processIdentifier) }; emit("ok"); return }
+    guard let n = Int(args[1]), n >= 1, n <= d.items.count, let (label, role) = was,
+          d.items[n - 1].label == label, d.items[n - 1].role == role
+    else { try fail("stale ref \(args[1])") }
+    if args[2] == "TYPE_TEXT" {
+      let text = stdinText()
+      if !setValue(els[n - 1], text) { try toApp(app) { typeText(text, pid: app.processIdentifier) } }
+    } else { try press(app, win, els[n - 1]) }
+    emit("ok")
+  case ("key", 2):
+    let (app, _) = try appRoot(args[0])
+    var known = true
+    if front { try inFront(app) { known = keyStroke(args[1], pid: nil) } }
+    else if !(sky(app) && shortcut(app, args[1])) { try toApp(app) { known = keyStroke(args[1], pid: app.processIdentifier) } }
+    guard known else { try fail("unknown key in \(args[1])") }
+    emit("pressed \(args[1])")
+  case ("menu", 2): try menu(args[0], args[1])
+  default:
+    try fail("usage: mac-ax dump|click|drag|scroll|type|act|key|menu|shot|ocr|serve APP ... | apps | running APP | front | trusted [--prompt]")
+  }
+}
+
+struct ServeReq: Decodable { let id: Int; let args: [String]; let stdin: String? }
+struct ServeRes: Encodable { let id: Int; let ok: Bool; let out: String?; let err: String? }
+
+func runServe() -> Never {
+  setvbuf(stdout, nil, _IOLBF, 0)
+  let enc = JSONEncoder(), dec = JSONDecoder()
+  while let line = readLine() {
+    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { continue }
+    var reqId = 0
+    let res: ServeRes
+    do {
+      guard let data = trimmed.data(using: .utf8) else { throw AxFailure(msg: "invalid utf-8") }
+      let req = try dec.decode(ServeReq.self, from: data)
+      reqId = req.id
+      guard let cmd = req.args.first else { throw AxFailure(msg: "missing command") }
+      serveOut = []
+      serveStdin = req.stdin ?? ""
+      try dispatch(cmd, Array(req.args.dropFirst()))
+      res = ServeRes(id: reqId, ok: true, out: (serveOut ?? []).joined(separator: "\n"), err: nil)
+    } catch let e as AxFailure {
+      res = ServeRes(id: reqId, ok: false, out: nil, err: e.msg)
+    } catch {
+      res = ServeRes(id: reqId, ok: false, out: nil, err: error.localizedDescription)
+    }
+    serveOut = nil; serveStdin = nil
+    if let json = try? enc.encode(res), let s = String(data: json, encoding: .utf8) {
+      print(s); fflush(stdout)
+    }
+  }
+  exit(0)
+}
+
+let cmd = args.isEmpty ? "" : args.removeFirst()
+if cmd == "watch" { watchPrompts() } // never returns
+if cmd == "serve" { runServe() }     // never returns
+do {
+  try dispatch(cmd, args)
+} catch let e as AxFailure {
+  print(e.msg); exit(1)
+} catch {
+  print(error.localizedDescription); exit(1)
 }
