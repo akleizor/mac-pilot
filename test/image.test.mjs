@@ -2,8 +2,8 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { deflateSync } from "node:zlib";
 import {
-  cropRegion, decodePng, encodePng, mapFromCrop, normToWindow,
-  parseShotOutput, patchChanged, resizeImage, scrollMoved, validZoomRegion,
+  cropRegion, decodePng, encodePng, IMAGE_MAX_EDGE, IMAGE_QUALITY, mapFromCrop, normToWindow,
+  parseShotOutput, patchChanged, resizeImage, scrollMoved, toDataUrl, validZoomRegion, ZOOM_QUALITY,
 } from "../lib/image.mjs";
 import { makeSolid, makeStriped, paintRect } from "./helpers.mjs";
 
@@ -55,6 +55,20 @@ describe("image.mjs PNG codec, crop/resize, and pixel verification", () => {
     assert.throws(() => decodePng(Buffer.from("not a png")), /valid PNG/);
     const valid = encodePng(makeSolid(4, 4, 1, 2, 3));
     assert.throws(() => decodePng(valid.subarray(0, 20)), /truncated|valid PNG/);
+  });
+
+  test("default full-window capture downscales to IMAGE_MAX_EDGE while zoom quality stays higher", () => {
+    assert.ok(ZOOM_QUALITY > IMAGE_QUALITY);
+
+    const big = makeSolid(2048, 1024, 10, 20, 30);
+    const scaled = resizeImage(big);
+    assert.equal(scaled.width, IMAGE_MAX_EDGE);
+    assert.equal(scaled.height, IMAGE_MAX_EDGE / 2);
+
+    const { base64 } = toDataUrl(big);
+    const decoded = decodePng(Buffer.from(base64, "base64"));
+    assert.equal(decoded.width, IMAGE_MAX_EDGE);
+    assert.equal(decoded.height, IMAGE_MAX_EDGE / 2);
   });
 
   test("resizeImage downsamples only above maxEdge", () => {
