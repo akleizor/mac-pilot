@@ -23,7 +23,7 @@ struct Item: Codable {
   var ref: String, role: String, label: String, kind: String
   var value: String? = nil, state: String? = nil, selected: Bool? = nil
 }
-struct Dump: Codable { var app: String, window: String, items: [Item], context: [String], locked: Bool? = nil, others: [String]? = nil }
+struct Dump: Codable { var app: String, window: String, items: [Item], context: [String], locked: Bool? = nil, others: [String]? = nil, frame: FrameOut? = nil }
 
 struct AxFailure: Error { let msg: String }
 var serveOut: [String]? = nil
@@ -70,11 +70,28 @@ func attrs(_ el: AXUIElement) -> [String: AnyObject] {
 
 func children(_ el: AXUIElement) -> [AXUIElement] { (attr(el, "AXChildren") as? [AXUIElement]) ?? [] }
 
+let INNER_FIELDS = ["AXRole", "AXValue", "AXChildren"]
+
+// innerAttrs fetches role, value and children of one descendant in a single AX round trip.
+func innerAttrs(_ el: AXUIElement) -> (role: String, value: String, kids: [AXUIElement]) {
+  var out: CFArray?
+  guard AXUIElementCopyMultipleAttributeValues(el, INNER_FIELDS as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &out) == .success,
+        let values = out as? [AnyObject] else { return ("", "", []) }
+  var d: [String: AnyObject] = [:]
+  for (name, v) in zip(INNER_FIELDS, values) {
+    if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { continue }
+    d[name] = v
+  }
+  return (clean(d["AXRole"]), clean(d["AXValue"]), (d["AXChildren"] as? [AXUIElement]) ?? [])
+}
+
 // text of descendants: the label of an unlabeled row or button
-func innerText(_ el: AXUIElement, _ depth: Int) -> String {
+func innerText(_ el: AXUIElement, _ depth: Int, preKids: [AXUIElement]? = nil) -> String {
   if depth > 4 { return "" }
-  let parts = children(el).map { c -> String in
-    clean(attr(c, "AXRole")) == "AXStaticText" ? clean(attr(c, "AXValue")) : innerText(c, depth + 1)
+  let kids = preKids ?? children(el)
+  let parts = kids.map { c -> String in
+    let (role, value, grand) = innerAttrs(c)
+    return role == "AXStaticText" ? value : innerText(c, depth + 1, preKids: grand)
   }.filter { !$0.isEmpty }
   return String(parts.joined(separator: " ").prefix(80))
 }
@@ -130,7 +147,7 @@ func elementIdentity(_ el: AXUIElement, _ a: [String: AnyObject]) -> (role: Stri
   guard let kind = KIND[role], enabled || sub == "AXSecureTextField" else { return nil }
   var label = clean(a["AXTitle"]).isEmpty ? clean(a["AXDescription"]) : clean(a["AXTitle"])
   if kind == "TYPE_TEXT", label.isEmpty { label = clean(a["AXPlaceholderValue"]) }
-  if label.isEmpty { label = innerText(el, 0) }
+  if label.isEmpty { label = innerText(el, 0, preKids: a["AXChildren"] as? [AXUIElement]) }
   guard !label.isEmpty || kind == "TYPE_TEXT" else { return nil }
   return (String((sub.isEmpty ? role : sub).dropFirst(2)), label.isEmpty ? "(unlabeled field)" : label, kind, enabled, sub)
 }
@@ -164,13 +181,43 @@ func cachedActTarget(_ appKey: String, _ refStr: String, was: (String, String)) 
   return (c.app, c.win, el)
 }
 
-func read(_ name: String, window pick: AXUIElement? = nil) throws -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement) {
+final class FrameBox { let lock = NSLock(); var out: FrameOut? = nil }
+struct FrameRequest { let maxEdge: Int; let quality: Double; let thumbEdge: Int }
+
+// captureFrameOut captures and encodes one window in memory off the main thread (dump --frame).
+func captureFrameOut(_ wid: CGWindowID, winW: Int, winH: Int, maxEdge: Int, quality: Double, thumbEdge: Int, scale: CGFloat) -> FrameOut? {
+  guard let img = captureByID(wid, scale: scale),
+        let scaled = try? scaledImage(img, maxEdge: maxEdge),
+        let thumb = try? renderThumbRGBA(scaled, maxEdge: thumbEdge),
+        let enc = try? encodeJpeg(scaled, quality: quality) else { return nil }
+  return FrameOut(winW: winW, winH: winH, width: enc.width, height: enc.height,
+                  mediaType: "image/jpeg", base64: enc.base64, thumb: thumb, region: nil)
+}
+
+func read(_ name: String, window pick: AXUIElement? = nil, frameReq: FrameRequest? = nil) throws -> (NSRunningApplication, Dump, [AXUIElement], AXUIElement) {
   let (app, root) = try appRoot(name)
   guard let win = try pick ?? window(root) else { try fail("\(app.localizedName ?? name) has no window") }
   var waitForWeb = false
   if sky(app) {
     keepAwake(win)
     waitForWeb = enableWeb(root)
+  }
+  // dump --frame: grab wid/frame upfront and capture+encode on a background queue while walk() reads AX.
+  let frameBox = FrameBox()
+  var frameSem: DispatchSemaphore? = nil
+  let screenIsLocked = screenLocked()
+  if let fr = frameReq, !screenIsLocked, let wid = windowID(win) {
+    let wf = frame(win) ?? .zero
+    // NSScreen is main-thread only: read the backing scale here, before the background capture.
+    let scale = screenScale(wf)
+    let sem = DispatchSemaphore(value: 0)
+    frameSem = sem
+    DispatchQueue.global(qos: .userInitiated).async {
+      let out = captureFrameOut(wid, winW: Int(wf.width), winH: Int(wf.height),
+                                maxEdge: fr.maxEdge, quality: fr.quality, thumbEdge: fr.thumbEdge, scale: scale)
+      frameBox.lock.lock(); frameBox.out = out; frameBox.lock.unlock()
+      sem.signal()
+    }
   }
   var items: [Item] = [], els: [AXUIElement] = [], context: [String] = [], seen = 0, web = false
   func walk(_ el: AXUIElement, _ depth: Int) {
@@ -206,9 +253,13 @@ func read(_ name: String, window pick: AXUIElement? = nil) throws -> (NSRunningA
     walk(win, 0)
   }
   // while the screen is locked the window attributes return the app element: reads work, mouse input does not
-  let locked = clean(attr(win, "AXRole")) == "AXApplication" || screenLocked()
-  return (app, Dump(app: app.localizedName ?? name, window: clean(attr(win, "AXTitle")), items: items, context: context,
-                    locked: locked ? true : nil), els, win)
+  let locked = clean(attr(win, "AXRole")) == "AXApplication" || screenIsLocked
+  var d = Dump(app: app.localizedName ?? name, window: clean(attr(win, "AXTitle")), items: items, context: context,
+               locked: locked ? true : nil)
+  if let sem = frameSem, sem.wait(timeout: .now() + 10) != .timedOut {
+    frameBox.lock.lock(); d.frame = frameBox.out; frameBox.lock.unlock()
+  }
+  return (app, d, els, win)
 }
 
 // target resolves a label (exact, then unique substring) among controls of `kind`,
@@ -326,14 +377,26 @@ let slCapture = sym(SKYLIGHT, "SLSHWCaptureWindowList", (@convention(c) (UInt32,
 let getPSN = sym(APPSVC, "GetProcessForPID", (@convention(c) (pid_t, UnsafeMutableRawPointer?) -> Int32).self)
 let axWindowID = sym(APPSVC, "_AXUIElementGetWindow", (@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError).self)
 
-// sky: the app is built on Chromium (Electron, CEF, Chrome), so it needs the SkyLight path
-func sky(_ app: NSRunningApplication) -> Bool {
+var skyCache: [String: Bool] = [:]
+
+func computeSky(_ app: NSRunningApplication) -> Bool {
   guard let dir = app.bundleURL?.appendingPathComponent("Contents/Frameworks").path,
         let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return false }
   // a Chromium renderer helper marks it whatever the framework is called (Dia and Arc ship "ArcCore")
   let renderer = { (d: String) in ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).contains { $0.hasSuffix(" (Renderer).app") } }
   return renderer(dir) || names.contains { $0.hasPrefix("Electron Framework") || $0.hasPrefix("Chromium Embedded Framework")
     || ($0.hasSuffix(" Framework.framework") && ($0.contains("Chrome") || $0.contains("Chromium"))) || renderer("\(dir)/\($0)/Helpers") }
+}
+
+// sky: the app is built on Chromium (Electron, CEF, Chrome), so it needs the SkyLight path.
+// The serve daemon caches the result per bundle path so repeated calls skip bundle directory
+// listings and PID reuse never serves a stale result.
+func sky(_ app: NSRunningApplication) -> Bool {
+  guard let key = app.bundleURL?.path else { return computeSky(app) }
+  if serveOut != nil, let hit = skyCache[key] { return hit }
+  let hit = computeSky(app)
+  if serveOut != nil { skyCache[key] = hit }
+  return hit
 }
 
 // inWeb: the control sits in a web area, where an AX press is often ignored
@@ -360,6 +423,11 @@ func enableWeb(_ root: AXUIElement) -> Bool {
 
 func screenLocked() -> Bool {
   ((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool) == true
+}
+
+// screenScale reads the backing scale of the screen holding rect; call on the main thread.
+func screenScale(_ rect: CGRect) -> CGFloat {
+  (NSScreen.screens.first { $0.frame.intersects(rect) } ?? NSScreen.main)?.backingScaleFactor ?? 2
 }
 
 func windowID(_ win: AXUIElement) -> CGWindowID? {
@@ -709,7 +777,7 @@ func shortcut(_ app: NSRunningApplication, _ combo: String) -> Bool {
 
 // sckImage captures one window through public ScreenCaptureKit (macOS 14+), bridged
 // synchronously with a timeout so CLI callers stay synchronous.
-func sckImage(_ wid: CGWindowID) -> CGImage? {
+func sckImage(_ wid: CGWindowID, scale: CGFloat) -> CGImage? {
   guard #available(macOS 14.0, *) else { return nil }
   let sem = DispatchSemaphore(value: 0)
   var out: CGImage?
@@ -718,7 +786,6 @@ func sckImage(_ wid: CGWindowID) -> CGImage? {
       let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
       if let w = content.windows.first(where: { $0.windowID == wid }) {
         let cfg = SCStreamConfiguration()
-        let scale = (NSScreen.screens.first { $0.frame.intersects(w.frame) } ?? NSScreen.main)?.backingScaleFactor ?? 2
         cfg.width = max(1, Int(w.frame.width * scale)); cfg.height = max(1, Int(w.frame.height * scale))
         cfg.showsCursor = false
         out = try await SCScreenshotManager.captureImage(
@@ -733,7 +800,7 @@ func sckImage(_ wid: CGWindowID) -> CGImage? {
 
 // captureByID: the zero-overhead SkyLight fast path first (covered windows, other Spaces),
 // then the public ScreenCaptureKit fallback when the private symbols are missing or fail.
-func captureByID(_ wid: CGWindowID) -> CGImage? {
+func captureByID(_ wid: CGWindowID, scale: CGFloat) -> CGImage? {
   if let slConnection, let slCapture {
     var id = wid
     if let arr = slCapture(slConnection(), &id, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0,
@@ -741,30 +808,32 @@ func captureByID(_ wid: CGWindowID) -> CGImage? {
       return Unmanaged<CGImage>.fromOpaque(raw).takeUnretainedValue()
     }
   }
-  return sckImage(wid)
+  return sckImage(wid, scale: scale)
 }
 
 // shot captures one window's backing store, even covered or on another Desktop (needs Screen Recording).
-func captureWindowImage(_ win: AXUIElement) throws -> CGImage {
+func captureWindowImage(_ win: AXUIElement, frame existingFrame: CGRect? = nil) throws -> CGImage {
   if screenLocked() { try fail("the screen is locked: screenshots cannot work") }
   guard let wid = windowID(win) else { try fail("window capture is unavailable") }
-  guard let img = captureByID(wid) else { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
+  let scale = screenScale(existingFrame ?? frame(win) ?? .zero)
+  guard let img = captureByID(wid, scale: scale) else { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
   return img
 }
 
 func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) throws {
-  let img = try captureWindowImage(win)
+  let wf = frame(win)
+  let img = try captureWindowImage(win, frame: wf)
   guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)
   else { try fail("cannot write \(path)") }
   CGImageDestinationAddImage(dest, img, nil)
   guard CGImageDestinationFinalize(dest) else { try fail("cannot write \(path)") }
-  let w = frame(win)?.size ?? .zero
+  let w = wf?.size ?? .zero
   emit("saved \(img.width)x\(img.height) \(path) (window \(Int(w.width))x\(Int(w.height)) points)")
 }
 
-struct FrameThumb: Encodable { let width: Int; let height: Int; let rgbaBase64: String }
-struct FrameRegion: Encodable { let x: Double; let y: Double; let w: Double; let h: Double }
-struct FrameOut: Encodable {
+struct FrameThumb: Codable { let width: Int; let height: Int; let rgbaBase64: String }
+struct FrameRegion: Codable { let x: Double; let y: Double; let w: Double; let h: Double }
+struct FrameOut: Codable {
   let winW: Int; let winH: Int; let width: Int; let height: Int
   let mediaType: String; let base64: String; let thumb: FrameThumb
   var region: FrameRegion? = nil
@@ -793,39 +862,40 @@ func renderThumbRGBA(_ img: CGImage, maxEdge: Int) throws -> FrameThumb {
   return FrameThumb(width: tw, height: th, rgbaBase64: bytes.base64EncodedString())
 }
 
-func encodeJpeg(_ img: CGImage, maxEdge: Int, quality: Double) throws -> (width: Int, height: Int, base64: String) {
+func scaledImage(_ img: CGImage, maxEdge: Int) throws -> CGImage {
   let (ow, oh) = scaleDims(img.width, img.height, maxEdge: maxEdge)
-  let outImg: CGImage
-  if ow == img.width && oh == img.height {
-    outImg = img
-  } else {
-    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-          let ctx = CGContext(data: nil, width: ow, height: oh, bitsPerComponent: 8, bytesPerRow: 0,
-                              space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-      try fail("cannot resize frame")
-    }
-    ctx.interpolationQuality = .high
-    ctx.draw(img, in: CGRect(x: 0, y: 0, width: ow, height: oh))
-    guard let scaled = ctx.makeImage() else { try fail("cannot build scaled frame") }
-    outImg = scaled
+  if ow == img.width && oh == img.height { return img }
+  guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+        let ctx = CGContext(data: nil, width: ow, height: oh, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+    try fail("cannot resize frame")
   }
+  ctx.interpolationQuality = .high
+  ctx.draw(img, in: CGRect(x: 0, y: 0, width: ow, height: oh))
+  guard let scaled = ctx.makeImage() else { try fail("cannot build scaled frame") }
+  return scaled
+}
+
+func encodeJpeg(_ img: CGImage, quality: Double) throws -> (width: Int, height: Int, base64: String) {
   let buf = NSMutableData()
   guard let dest = CGImageDestinationCreateWithData(buf as CFMutableData, "public.jpeg" as CFString, 1, nil)
   else { try fail("cannot encode jpeg") }
   let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: max(0.2, min(1.0, quality))]
-  CGImageDestinationAddImage(dest, outImg, props as CFDictionary)
+  CGImageDestinationAddImage(dest, img, props as CFDictionary)
   guard CGImageDestinationFinalize(dest) else { try fail("cannot finalize jpeg") }
-  return (outImg.width, outImg.height, (buf as Data).base64EncodedString())
+  return (img.width, img.height, (buf as Data).base64EncodedString())
 }
 
 // frame captures one window directly in memory: optional Retina crop + CoreGraphics downscale +
 // JPEG base64 + small full-window RGBA thumb for local pixel-diff checks (zero disk I/O).
 func captureFrame(_ win: AXUIElement, maxEdge: Int, quality: Double, thumbEdge: Int, crop: (Int, Int, Int, Int)?) throws {
-  let fullImg = try captureWindowImage(win)
-  let thumb = try renderThumbRGBA(fullImg, maxEdge: thumbEdge)
-  var target = fullImg
+  let wf = frame(win)
+  let fullImg = try captureWindowImage(win, frame: wf)
+  let thumb: FrameThumb
+  var target: CGImage
   var region: FrameRegion? = nil
   if let (bx, by, bw, bh) = crop {
+    thumb = try renderThumbRGBA(fullImg, maxEdge: thumbEdge)
     let fw = fullImg.width, fh = fullImg.height
     let px = min(fw - 1, max(0, (bx * fw) / 1000))
     let py = min(fh - 1, max(0, (by * fh) / 1000))
@@ -834,17 +904,21 @@ func captureFrame(_ win: AXUIElement, maxEdge: Int, quality: Double, thumbEdge: 
     guard let cropped = fullImg.cropping(to: CGRect(x: px, y: py, width: pw, height: ph)) else {
       try fail("cannot crop frame region")
     }
-    target = cropped
+    target = try scaledImage(cropped, maxEdge: maxEdge)
     region = FrameRegion(
       x: Double(px) * 1000.0 / Double(fw),
       y: Double(py) * 1000.0 / Double(fh),
       w: Double(pw) * 1000.0 / Double(fw),
       h: Double(ph) * 1000.0 / Double(fh)
     )
+  } else {
+    // scale once at maxEdge; derive both the JPEG and the local-diff thumb from the smaller image
+    target = try scaledImage(fullImg, maxEdge: maxEdge)
+    thumb = try renderThumbRGBA(target, maxEdge: thumbEdge)
   }
-  let enc = try encodeJpeg(target, maxEdge: maxEdge, quality: quality)
-  let wf = frame(win)?.size ?? CGSize(width: fullImg.width, height: fullImg.height)
-  let out = FrameOut(winW: Int(wf.width), winH: Int(wf.height), width: enc.width, height: enc.height,
+  let enc = try encodeJpeg(target, quality: quality)
+  let size = wf?.size ?? CGSize(width: fullImg.width, height: fullImg.height)
+  let out = FrameOut(winW: Int(size.width), winH: Int(size.height), width: enc.width, height: enc.height,
                      mediaType: "image/jpeg", base64: enc.base64, thumb: thumb, region: region)
   emit(String(data: try JSONEncoder().encode(out), encoding: .utf8)!)
 }
@@ -870,8 +944,8 @@ func ocr(_ app: NSRunningApplication, _ win: AXUIElement) throws {
   for (i, (id, r)) in wins.enumerated() {
     let img: CGImage
     if i == 0 {
-      img = try captureWindowImage(win)
-    } else if let hit = captureByID(id) {
+      img = try captureWindowImage(win, frame: wf)
+    } else if let hit = captureByID(id, scale: screenScale(r)) {
       img = hit
     } else {
       continue
@@ -1085,7 +1159,8 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
   let right = args.contains("--right"), double = args.contains("--double")
   let front = args.contains("--front") // real input with the app in front: see inFront
   let submit = args.contains("--submit") // type --front: press Return after the text
-  args.removeAll { $0 == "--right" || $0 == "--double" || $0 == "--front" || $0 == "--submit" }
+  let frameFlag = args.contains("--frame") // dump APP --frame: parallel window frame+thumb in the dump JSON
+  args.removeAll { $0 == "--right" || $0 == "--double" || $0 == "--front" || $0 == "--submit" || $0 == "--frame" }
   let gesture: Gesture = right ? .right : double ? .double : .click
   var mods = CGEventFlags() // --mods cmd+shift on click and drag
   for m in (take("--mods")?[0] ?? "").lowercased().split(separator: "+") {
@@ -1118,7 +1193,8 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     guard let a = findApp(args[0]) else { try fail("no running app named \(args[0])") }
     emit(String(a.processIdentifier))
   case ("dump", 1):
-    var (app, d, els, win) = try read(args[0])
+    let frameReq = frameFlag ? FrameRequest(maxEdge: maxEdge, quality: quality, thumbEdge: thumbEdge) : nil
+    var (app, d, els, win) = try read(args[0], frameReq: frameReq)
     updateServeCache(args[0], app, win, d, els)
     let others = ((attr(AXUIElementCreateApplication(app.processIdentifier), "AXWindows") as? [AXUIElement]) ?? [])
       .filter { !CFEqual($0, win) }.map { clean(attr($0, "AXTitle")) }.filter { !$0.isEmpty }
@@ -1258,7 +1334,7 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
     emit("pressed \(args[1])")
   case ("menu", 2): try menu(args[0], args[1])
   default:
-    try fail("usage: macpilot-ax dump|click|drag|scroll|type|act|key|menu|shot|ocr|serve APP ... | apps | running APP | front | trusted [--prompt]")
+    try fail("usage: macpilot-ax dump|click|drag|scroll|type|act|key|menu|shot|ocr|serve APP ... | apps | running APP | front | trusted [--prompt] | dump APP [--frame]")
   }
 }
 
