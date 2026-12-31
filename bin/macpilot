@@ -1,3 +1,11 @@
-#!/usr/bin/env bash
-# macpilot — operate macOS apps through Accessibility (dump, click, type, key, menu, flow); see ../SKILL.md
-exec node "$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)/lib/macpilot.mjs" "$@"
+#!/usr/bin/env node
+// macpilot — operate macOS apps through Accessibility (dump, click, type, key, menu, flow); see ../SKILL.md
+"use strict";
+const { realpathSync } = require("node:fs");
+const { dirname, join } = require("node:path");
+const { pathToFileURL } = require("node:url");
+const root = join(dirname(realpathSync(__filename)), "..");
+import(pathToFileURL(join(root, "lib", "macpilot.mjs")).href).catch((e) => {
+  console.error(`macpilot: ${e && e.message ? e.message : e}`);
+  process.exitCode = 1;
+});

@@ -14,26 +14,32 @@ const makeObs = (window, items = [], context = []) => ({
   sig: JSON.stringify([window, items, context]),
 });
 
-const openaiToolReply = (steps, id = "tc_1") => ({
+const openaiToolReply = (steps, id = "tc_1", extra = {}) => ({
   ok: true,
   status: 200,
   json: async () => ({
     choices: [{
       message: {
         content: null,
-        tool_calls: [{ id, type: "function", function: { name: "desktop", arguments: JSON.stringify({ steps }) } }],
+        tool_calls: [{ id, type: "function", function: { name: "desktop", arguments: JSON.stringify({ steps, ...extra }) } }],
       },
     }],
   }),
 });
 
-const anthropicToolReply = (steps, id = "tu_1") => ({
+const anthropicToolReply = (steps, id = "tu_1", extra = {}) => ({
   ok: true,
   status: 200,
   json: async () => ({
-    content: [{ type: "tool_use", id, name: "desktop", input: { steps } }],
+    content: [{ type: "tool_use", id, name: "desktop", input: { steps, ...extra } }],
   }),
 });
+
+const sseAnthropicTool = (argsJson, id = "tu_sse") => sseResponse([
+  `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name: "desktop" } })}\n\n`,
+  `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: argsJson } })}\n\n`,
+  `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+]);
 
 const noSleep = async () => {};
 
@@ -271,6 +277,7 @@ describe("token optimizations: locator dedupe, earlier compaction, compact promp
     const root = DESKTOP_TOOL.parameters, step = root.properties.steps.items, props = step.properties;
     assert.equal(DESKTOP_TOOL.name, "desktop");
     assert.deepEqual(root.required, ["steps"]);
+    assert.equal(root.properties.expect.type, "string");
     assert.equal(root.properties.steps.maxItems, 8);
     assert.deepEqual(step.required, ["action", "effect"]);
     assert.deepEqual(props.action.enum, ["click", "drag", "type", "fill", "key", "scroll", "menu", "zoom", "look", "done", "blocked"]);
@@ -996,5 +1003,392 @@ describe("runAgent end-to-end flows", () => {
       executed.map((s) => s.ref || `label:${s.label}`),
       ["1", "1", "label:Sheet OK"],
     );
+  });
+});
+
+describe("extreme latency: --until, expect, eager streaming, combined observeWithShot", () => {
+  const openaiProvider = { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" };
+  const anthropicProvider = { name: "anthropic", api: "anthropic", url: "https://example.test/v1/messages", key: "k", model: "m" };
+
+  test("parseAgentArgs accepts --until", () => {
+    assert.equal(parseAgentArgs(["Open", "--until", "Saved"], [], "", {}).until, "Saved");
+    assert.equal(parseAgentArgs(["Open"], [], "", {}).until, "");
+  });
+
+  test("--until completes on initial observe with zero LLM rounds", async () => {
+    let fetches = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Check", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none", until: "welcome" },
+      surface: "test",
+      driver: {
+        observe: async () => makeObs("Notes", [{ ref: "1", role: "Button", label: "OK", kind: "CLICK" }], ["Welcome to Notes"]),
+        act: async () => "ok",
+      },
+      log: () => {},
+      io: { fetchFn: async () => { fetches++; return openaiToolReply([{ action: "done", effect: "none" }]); }, sleepFn: noSleep },
+    });
+    assert.equal(fetches, 0);
+    assert.equal(res.ok, true);
+    assert.equal(res.actions, 0);
+    assert.equal(res.rounds, 0);
+  });
+
+  test("--until completes right after the post-action observe with no extra LLM round", async () => {
+    const obs1 = makeObs("Editor", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }]);
+    const obs2 = makeObs("Editor", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }], ["Saved changes"]);
+    let obsN = 0, turns = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Save", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none", until: "saved changes" },
+      surface: "test",
+      driver: { observe: async () => (obsN++ === 0 ? obs1 : obs2), act: async () => "clicked Save" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async () => {
+          turns++;
+          return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "u1");
+        },
+      },
+    });
+    assert.equal(turns, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.actions, 1);
+    assert.equal(res.rounds, 1);
+    assert.equal(res.summary, 'matched "saved changes"');
+  });
+
+  test("--until rejects a premature done until the text is visible", async () => {
+    const obs1 = makeObs("Editor", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }]);
+    const obs2 = makeObs("Editor", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }], ["Saved: done"]);
+    const bodies = [];
+    let obsN = 0, turns = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Save", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none", until: "Saved: done" },
+      surface: "test",
+      driver: { observe: async () => (obsN++ === 0 ? obs1 : obs2), act: async () => "clicked Save" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          bodies.push(req.body);
+          turns++;
+          if (turns === 1) return openaiToolReply([{ action: "done", summary: "premature", effect: "none" }], "d1");
+          return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "d2");
+        },
+      },
+    });
+    assert.equal(turns, 2);
+    assert.match(bodies[1], /Not done: the window does not show/);
+    assert.equal(res.ok, true);
+    assert.equal(res.actions, 1);
+    assert.equal(res.summary, 'matched "Saved: done"');
+  });
+
+  test("expect matched after a clean batch skips Round 2 completely", async () => {
+    const obs1 = makeObs("Docs", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }]);
+    const obs2 = makeObs("Docs", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }], ["Document saved"]);
+    let obsN = 0, turns = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Save doc", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: { observe: async () => (obsN++ === 0 ? obs1 : obs2), act: async () => "clicked Save" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async () => {
+          turns++;
+          return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "e1", { expect: "Document saved" });
+        },
+      },
+    });
+    assert.equal(turns, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.actions, 1);
+    assert.equal(res.rounds, 1);
+    assert.equal(res.summary, 'verified "Document saved"');
+  });
+
+  test("expect not matched on screen silently continues to Round 2", async () => {
+    const obs1 = makeObs("Docs", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }]);
+    const obs2 = makeObs("Wait", [{ ref: "1", role: "Button", label: "Retry", kind: "CLICK" }], ["Something else"]);
+    let obsN = 0, turns = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Save doc", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: { observe: async () => (obsN++ === 0 ? obs1 : obs2), act: async () => "clicked Save" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async () => {
+          turns++;
+          if (turns === 1) return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "e1", { expect: "Never appears" });
+          return openaiToolReply([{ action: "done", summary: "second round", effect: "none" }], "e2");
+        },
+      },
+    });
+    assert.equal(turns, 2);
+    assert.equal(res.rounds, 2);
+    assert.equal(res.summary, "second round");
+  });
+
+  test("expect does not finish when the batch produced no change", async () => {
+    const obs = makeObs("Docs", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }], ["Document saved"]);
+    let turns = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Save doc", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: { observe: async () => obs, act: async () => "clicked Save" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async () => {
+          turns++;
+          if (turns === 1) return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "e1", { expect: "Document saved" });
+          return openaiToolReply([{ action: "done", summary: "from round 2", effect: "none" }], "e2");
+        },
+      },
+    });
+    assert.equal(turns, 2);
+    assert.equal(res.rounds, 2);
+    assert.equal(res.summary, "from round 2");
+  });
+
+  test("Anthropic streamed calls send eager_input_streaming: true; non-stream omits it", async () => {
+    const payloads = [];
+    const driver = {
+      observe: async () => makeObs("Win", [{ ref: "1", role: "Button", label: "OK", kind: "CLICK" }]),
+      act: async () => "ok",
+    };
+    const fetchFn = async (_u, req) => {
+      payloads.push(JSON.parse(req.body));
+      return sseAnthropicTool('{"steps":[{"action":"done","summary":"ok","effect":"none"}]}');
+    };
+    const res = await runAgent({
+      provider: anthropicProvider,
+      o: { goal: "Check", steps: 3, vision: "never", values: [], allowRisky: false, dryRun: false, effort: "none" },
+      surface: "test",
+      driver,
+      log: () => {},
+      io: { fetchFn, sleepFn: noSleep },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(payloads[0].tools[0].eager_input_streaming, true);
+
+    const plain = [];
+    await runAgent({
+      provider: anthropicProvider,
+      o: { goal: "Check", steps: 3, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver,
+      log: () => {},
+      io: { fetchFn: async (_u, req) => { plain.push(JSON.parse(req.body)); return anthropicToolReply([{ action: "done", effect: "none" }]); }, sleepFn: noSleep },
+    });
+    assert.equal("eager_input_streaming" in plain[0].tools[0], false);
+  });
+
+  test("Anthropic eager_input_streaming HTTP 400 falls back automatically and remembers", async () => {
+    const payloads = [];
+    let turns = 0;
+    const res = await runAgent({
+      provider: anthropicProvider,
+      o: { goal: "Check", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, effort: "none" },
+      surface: "test",
+      driver: {
+        observe: async () => makeObs("Win", [{ ref: "1", role: "Button", label: "OK", kind: "CLICK" }]),
+        act: async () => "ok",
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          const body = JSON.parse(req.body);
+          payloads.push(body);
+          if (body.tools[0].eager_input_streaming) {
+            return { ok: false, status: 400, text: async () => '{"error":"eager_input_streaming: Extra inputs are not permitted"}' };
+          }
+          turns++;
+          if (turns === 1) return sseAnthropicTool('{"steps":[{"action":"click","ref":"1","effect":"none"}]}', "t1");
+          return sseAnthropicTool('{"steps":[{"action":"done","summary":"ok","effect":"none"}]}', "t2");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(payloads.length, 3);
+    assert.equal(payloads[0].tools[0].eager_input_streaming, true);
+    assert.equal("eager_input_streaming" in payloads[1].tools[0], false);
+    assert.equal("eager_input_streaming" in payloads[2].tools[0], false);
+  });
+
+  test("effort rejection retries without effort first, then drops eager_input_streaming on continued 400", async () => {
+    const payloads = [];
+    const res = await runAgent({
+      provider: anthropicProvider,
+      o: { goal: "Check", steps: 3, vision: "never", values: [], allowRisky: false, dryRun: false, effort: "low" },
+      surface: "test",
+      driver: { observe: async () => makeObs("Win", []), act: async () => "ok" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          const body = JSON.parse(req.body);
+          payloads.push(body);
+          if (body.output_config) {
+            return { ok: false, status: 400, text: async () => '{"error":"output_config: Extra inputs are not permitted"}' };
+          }
+          if (body.tools[0].eager_input_streaming) {
+            return { ok: false, status: 400, text: async () => '{"error":"eager_input_streaming: Extra inputs are not permitted"}' };
+          }
+          return sseAnthropicTool('{"steps":[{"action":"done","summary":"ok","effect":"none"}]}', "t1");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(payloads.length, 3);
+    assert.deepEqual(payloads[0].output_config, { effort: "low" });
+    assert.equal(payloads[0].tools[0].eager_input_streaming, true);
+    assert.equal(payloads[1].output_config, undefined);
+    assert.equal(payloads[1].tools[0].eager_input_streaming, true);
+    assert.equal(payloads[2].output_config, undefined);
+    assert.equal("eager_input_streaming" in payloads[2].tools[0], false);
+  });
+
+  test("explicit eager_input_streaming rejection disables eager first and keeps effort", async () => {
+    const payloads = [];
+    const res = await runAgent({
+      provider: anthropicProvider,
+      o: { goal: "Check", steps: 3, vision: "never", values: [], allowRisky: false, dryRun: false, effort: "low" },
+      surface: "test",
+      driver: { observe: async () => makeObs("Win", []), act: async () => "ok" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          const body = JSON.parse(req.body);
+          payloads.push(body);
+          if (body.tools[0].eager_input_streaming) {
+            return { ok: false, status: 400, text: async () => '{"error":"eager_input_streaming is not supported"}' };
+          }
+          return sseAnthropicTool('{"steps":[{"action":"done","summary":"ok","effect":"none"}]}', "t1");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(payloads.length, 2);
+    assert.deepEqual(payloads[1].output_config, { effort: "low" });
+    assert.equal("eager_input_streaming" in payloads[1].tools[0], false);
+  });
+
+  test("driver.observeWithShot is used for initial (vision always) and post-action rounds", async () => {
+    const shotA = { image: makeSolid(4, 2, 1, 2, 3), encoded: { base64: "INIT_JPEG", mediaType: "image/jpeg" }, winW: 100, winH: 50 };
+    const shotB = { image: makeSolid(4, 2, 9, 8, 7), encoded: { base64: "UPDATED_JPEG", mediaType: "image/jpeg" }, winW: 100, winH: 50 };
+    const obsA = makeObs("Win", [{ ref: "1", role: "Button", label: "Go", kind: "CLICK" }]);
+    const obsB = makeObs("Win", [{ ref: "1", role: "Button", label: "Done", kind: "CLICK" }]);
+    let combined = 0, observes = 0, shots = 0, turns = 0;
+    const sent = [];
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Go", steps: 3, vision: "always", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: {
+        observe: async () => { observes++; return obsA; },
+        observeWithShot: async () => { combined++; return combined === 1 ? { obs: obsA, shot: shotA } : { obs: obsB, shot: shotB }; },
+        shot: async () => { shots++; return shotA; },
+        act: async () => "clicked Go",
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          sent.push(JSON.parse(req.body));
+          turns++;
+          if (turns === 1) return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "o1");
+          return openaiToolReply([{ action: "done", summary: "ok", effect: "none" }], "o2");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(combined, 2);
+    assert.equal(observes, 0);
+    assert.equal(shots, 0);
+    const firstImg = sent[0].messages[1].content.find((p) => p.type === "image_url").image_url.url;
+    assert.match(firstImg, /INIT_JPEG/);
+    assert.match(JSON.stringify(sent[1]), /UPDATED_JPEG/);
+  });
+
+  test("observeWithShot returning no shot keeps obs and falls back to shot() without re-observing", async () => {
+    const shotA = { image: makeSolid(4, 2, 1, 2, 3), encoded: { base64: "FALLBACK_JPEG", mediaType: "image/jpeg" }, winW: 100, winH: 50 };
+    const obs = makeObs("Win", [{ ref: "1", role: "Button", label: "Go", kind: "CLICK" }]);
+    let combined = 0, observes = 0, shots = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Go", steps: 2, vision: "always", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: {
+        observeWithShot: async () => { combined++; return { obs, shot: null }; },
+        observe: async () => { observes++; return obs; },
+        shot: async () => { shots++; return shotA; },
+        act: async () => "ok",
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async () => openaiToolReply([{ action: "done", summary: "ok", effect: "none" }], "d1"),
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(combined, 1);
+    assert.equal(observes, 0);
+    assert.equal(shots, 1);
+  });
+
+  test("expect already present before the batch does not false-fire", async () => {
+    const obs1 = makeObs("Docs", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }], ["Document saved"]);
+    const obs2 = makeObs("Docs", [{ ref: "1", role: "Button", label: "Save", kind: "CLICK" }, { ref: "2", role: "Button", label: "Close", kind: "CLICK" }], ["Document saved"]);
+    let obsN = 0, turns = 0;
+    const res = await runAgent({
+      provider: openaiProvider,
+      o: { goal: "Save doc", steps: 4, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: { observe: async () => (obsN++ === 0 ? obs1 : obs2), act: async () => "clicked Save" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async () => {
+          turns++;
+          if (turns === 1) return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "e1", { expect: "Document saved" });
+          return openaiToolReply([{ action: "done", summary: "from round 2", effect: "none" }], "e2");
+        },
+      },
+    });
+    assert.equal(turns, 2);
+    assert.equal(res.rounds, 2);
+    assert.equal(res.summary, "from round 2");
+  });
+
+  test("unrelated HTTP 400 invalid_request_error does not retry or disable effort/eager", async () => {
+    const payloads = [];
+    await assert.rejects(runAgent({
+      provider: anthropicProvider,
+      o: { goal: "Check", steps: 3, vision: "never", values: [], allowRisky: false, dryRun: false, effort: "low" },
+      surface: "test",
+      driver: { observe: async () => makeObs("Win", []), act: async () => "ok" },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          payloads.push(JSON.parse(req.body));
+          return { ok: false, status: 400, text: async () => '{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be greater than 0"}}' };
+        },
+      },
+    }), /HTTP 400/);
+    assert.equal(payloads.length, 1);
+    assert.deepEqual(payloads[0].output_config, { effort: "low" });
+    assert.equal(payloads[0].tools[0].eager_input_streaming, true);
   });
 });
