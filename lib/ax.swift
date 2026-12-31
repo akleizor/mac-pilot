@@ -209,7 +209,7 @@ func read(_ name: String, window pick: AXUIElement? = nil, frameReq: FrameReques
   if let fr = frameReq, !screenIsLocked, let wid = windowID(win) {
     let wf = frame(win) ?? .zero
     // NSScreen is main-thread only: read the backing scale here, before the background capture.
-    let scale: CGFloat = (NSScreen.screens.first { $0.frame.intersects(wf) } ?? NSScreen.main)?.backingScaleFactor ?? 2
+    let scale = screenScale(wf)
     let sem = DispatchSemaphore(value: 0)
     frameSem = sem
     DispatchQueue.global(qos: .userInitiated).async {
@@ -812,21 +812,22 @@ func captureByID(_ wid: CGWindowID, scale: CGFloat) -> CGImage? {
 }
 
 // shot captures one window's backing store, even covered or on another Desktop (needs Screen Recording).
-func captureWindowImage(_ win: AXUIElement) throws -> CGImage {
+func captureWindowImage(_ win: AXUIElement, frame existingFrame: CGRect? = nil) throws -> CGImage {
   if screenLocked() { try fail("the screen is locked: screenshots cannot work") }
   guard let wid = windowID(win) else { try fail("window capture is unavailable") }
-  let scale = screenScale(frame(win) ?? .zero)
+  let scale = screenScale(existingFrame ?? frame(win) ?? .zero)
   guard let img = captureByID(wid, scale: scale) else { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
   return img
 }
 
 func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) throws {
-  let img = try captureWindowImage(win)
+  let wf = frame(win)
+  let img = try captureWindowImage(win, frame: wf)
   guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)
   else { try fail("cannot write \(path)") }
   CGImageDestinationAddImage(dest, img, nil)
   guard CGImageDestinationFinalize(dest) else { try fail("cannot write \(path)") }
-  let w = frame(win)?.size ?? .zero
+  let w = wf?.size ?? .zero
   emit("saved \(img.width)x\(img.height) \(path) (window \(Int(w.width))x\(Int(w.height)) points)")
 }
 
@@ -888,7 +889,8 @@ func encodeJpeg(_ img: CGImage, quality: Double) throws -> (width: Int, height: 
 // frame captures one window directly in memory: optional Retina crop + CoreGraphics downscale +
 // JPEG base64 + small full-window RGBA thumb for local pixel-diff checks (zero disk I/O).
 func captureFrame(_ win: AXUIElement, maxEdge: Int, quality: Double, thumbEdge: Int, crop: (Int, Int, Int, Int)?) throws {
-  let fullImg = try captureWindowImage(win)
+  let wf = frame(win)
+  let fullImg = try captureWindowImage(win, frame: wf)
   let thumb: FrameThumb
   var target: CGImage
   var region: FrameRegion? = nil
@@ -915,8 +917,8 @@ func captureFrame(_ win: AXUIElement, maxEdge: Int, quality: Double, thumbEdge: 
     thumb = try renderThumbRGBA(target, maxEdge: thumbEdge)
   }
   let enc = try encodeJpeg(target, quality: quality)
-  let wf = frame(win)?.size ?? CGSize(width: fullImg.width, height: fullImg.height)
-  let out = FrameOut(winW: Int(wf.width), winH: Int(wf.height), width: enc.width, height: enc.height,
+  let size = wf?.size ?? CGSize(width: fullImg.width, height: fullImg.height)
+  let out = FrameOut(winW: Int(size.width), winH: Int(size.height), width: enc.width, height: enc.height,
                      mediaType: "image/jpeg", base64: enc.base64, thumb: thumb, region: region)
   emit(String(data: try JSONEncoder().encode(out), encoding: .utf8)!)
 }
@@ -942,7 +944,7 @@ func ocr(_ app: NSRunningApplication, _ win: AXUIElement) throws {
   for (i, (id, r)) in wins.enumerated() {
     let img: CGImage
     if i == 0 {
-      img = try captureWindowImage(win)
+      img = try captureWindowImage(win, frame: wf)
     } else if let hit = captureByID(id, scale: screenScale(r)) {
       img = hit
     } else {
