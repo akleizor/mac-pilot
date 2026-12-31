@@ -1,8 +1,9 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  assessEffect, compactMessagesForCache, effectiveEffort, formatSurfaceDelta, InvalidPlanError,
-  parseAgentArgs, pruneOldImages, resolveEngine, resolveProvider, runAgent, structuralSig, validateBatch,
+  assessEffect, buildSystemPrompt, compactMessagesForCache, dedupeControls, DESKTOP_TOOL, effectiveEffort,
+  formatSurfaceDelta, InvalidPlanError, parseAgentArgs, pruneOldImages, resolveEngine, resolveProvider,
+  runAgent, structuralSig, validateBatch,
 } from "../lib/agent.mjs";
 import { makeSolid, makeStriped, sseResponse } from "./helpers.mjs";
 
@@ -153,6 +154,155 @@ describe("validateBatch & parseAgentArgs", () => {
     assert.equal(msgs[2].images.length, 0);
     assert.equal(msgs[3].images[0].base64, "img4");
     assert.equal(msgs[4].images[0].base64, "img5");
+  });
+});
+
+describe("token optimizations: locator dedupe, earlier compaction, compact prompt/schema", () => {
+  test("dedupeControls collapses wrapper+inner duplicates and exact copies, keeping refs valid", () => {
+    const wrapped = [
+      { ref: "1", role: "Row", label: "Open", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "Open", kind: "CLICK" },
+      { ref: "3", role: "Button", label: "Cancel", kind: "CLICK" },
+    ];
+    assert.deepEqual(dedupeControls(wrapped).map((it) => it.ref), ["2", "3"]);
+
+    const exact = [
+      { ref: "4", role: "Button", label: "Save", kind: "CLICK" },
+      { ref: "5", role: "Button", label: "Save", kind: "CLICK" },
+    ];
+    assert.deepEqual(dedupeControls(exact).map((it) => it.ref), ["4"]);
+
+    // Distinct controls sharing a label but not a role/kind are never dropped.
+    const distinct = [
+      { ref: "6", role: "Button", label: "Search", kind: "CLICK" },
+      { ref: "7", role: "TextField", label: "Search", kind: "TYPE_TEXT" },
+      { ref: "8", role: "Button", label: "Item", kind: "CLICK" },
+      { ref: "9", role: "Button", label: "Item", kind: "CLICK", state: "disabled" },
+    ];
+    assert.deepEqual(dedupeControls(distinct).map((it) => it.ref), ["6", "7", "8", "9"]);
+
+    // Overlapping geometry merges co-located wrapper/actionable pairs; far-apart ones stay.
+    const overlapping = [
+      { ref: "10", role: "Group", label: "Play", kind: "CLICK", frame: { x: 10, y: 10, w: 80, h: 30 } },
+      { ref: "11", role: "Button", label: "Play", kind: "CLICK", frame: { x: 12, y: 11, w: 76, h: 28 } },
+    ];
+    assert.deepEqual(dedupeControls(overlapping).map((it) => it.ref), ["11"]);
+    const separate = [
+      { ref: "12", role: "Group", label: "Play", kind: "CLICK", frame: { x: 0, y: 0, w: 40, h: 20 } },
+      { ref: "13", role: "Button", label: "Play", kind: "CLICK", frame: { x: 400, y: 300, w: 40, h: 20 } },
+    ];
+    assert.deepEqual(dedupeControls(separate).map((it) => it.ref), ["12", "13"]);
+  });
+
+  test("runAgent excludes dropped wrapper refs from ByRef while keeping inner button refs", async () => {
+    const obs = makeObs("Toolbar", [
+      { ref: "1", role: "Row", label: "Open", kind: "CLICK" },
+      { ref: "2", role: "Button", label: "Open", kind: "CLICK" },
+    ]);
+    const seenBodies = [];
+    const acted = [];
+    let turn = 0;
+    const res = await runAgent({
+      provider: { name: "openai", api: "openai", url: "https://example.test/v1/chat/completions", key: "k", model: "m" },
+      o: { goal: "Open", steps: 5, vision: "never", values: [], allowRisky: false, dryRun: false, stream: false, effort: "none" },
+      surface: "test",
+      driver: {
+        observe: async () => obs,
+        act: async (step, { target }) => { acted.push({ ref: step.ref, target: target?.ref }); return "clicked"; },
+      },
+      log: () => {},
+      io: {
+        sleepFn: noSleep,
+        fetchFn: async (_u, req) => {
+          seenBodies.push(req.body);
+          turn++;
+          if (turn === 1) return openaiToolReply([{ action: "click", ref: "1", effect: "none" }], "d1");
+          if (turn === 2) return openaiToolReply([{ action: "click", ref: "2", effect: "none" }], "d2");
+          return openaiToolReply([{ action: "done", summary: "ok", effect: "none" }], "d3");
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    const initText = JSON.parse(seenBodies[0]).messages[1].content;
+    assert.doesNotMatch(initText, /@1 \[Row/);
+    assert.match(initText, /@2 \[Button\/CLICK\] "Open"/);
+    assert.deepEqual(acted, [{ ref: "2", target: "2" }]);
+  });
+
+  test("image compaction defaults trigger earlier, keeping 1 image (2 during active zoom)", () => {
+    const mk = (n) => ({ role: "user", text: `m${n}`, images: [{ base64: `img${n}`, mediaType: "image/jpeg" }] });
+    const three = [1, 2, 3].map(mk);
+    const snap = three.slice();
+    // 1-2 round flows (3 image turns) stay append-only: zero mutation for KV cache
+    assert.equal(compactMessagesForCache(three), false);
+    for (let i = 0; i < three.length; i++) assert.strictEqual(three[i], snap[i]);
+
+    const four = [...three, mk(4)];
+    assert.equal(compactMessagesForCache(four), true);
+    assert.equal(four[0].images.length, 0);
+    assert.match(four[0].text, /earlier screenshot omitted/);
+    assert.equal(four[1].images.length, 0);
+    assert.equal(four[2].images.length, 0);
+    assert.equal(four[3].images[0].base64, "img4");
+
+    // Active close-up zoom keeps the crop plus the previous full-window image.
+    const zoomed = [1, 2, 3, 4].map(mk);
+    assert.equal(compactMessagesForCache(zoomed, { activeZoom: true }), true);
+    assert.equal(zoomed[1].images.length, 0);
+    assert.equal(zoomed[2].images[0].base64, "img3");
+    assert.equal(zoomed[3].images[0].base64, "img4");
+
+    const pruned = pruneOldImages([1, 2, 3].map(mk));
+    assert.equal(pruned[1].images.length, 0);
+    assert.equal(pruned[2].images[0].base64, "img3");
+  });
+
+  test("compact system prompt and tool schema keep every rule, parameter and safety guard", () => {
+    const sys = buildSystemPrompt("macOS app TestApp", "Do the thing");
+    for (const needle of [
+      "1-8", '"ref"', '"label"', '"fill"', "0-1000", "{x,y,w,h}", "Never guess coordinates", "max 3",
+      '"effect"', "none, pay, delete, send, move, run, agree", "irreversible or external",
+      "done", "blocked", "captcha", "login", "permission prompt", "earlier step", "in this batch",
+      "blindly repeat", "visibly confirmed",
+    ]) {
+      assert.ok(sys.includes(needle), `system prompt lost "${needle}"`);
+    }
+
+    const root = DESKTOP_TOOL.parameters, step = root.properties.steps.items, props = step.properties;
+    assert.equal(DESKTOP_TOOL.name, "desktop");
+    assert.deepEqual(root.required, ["steps"]);
+    assert.equal(root.properties.steps.maxItems, 8);
+    assert.deepEqual(step.required, ["action", "effect"]);
+    assert.deepEqual(props.action.enum, ["click", "drag", "type", "fill", "key", "scroll", "menu", "zoom", "look", "done", "blocked"]);
+    assert.deepEqual(props.effect.enum, ["none", "pay", "delete", "send", "move", "run", "agree"]);
+    for (const name of ["ref", "label", "fields", "x", "y", "to_x", "to_y", "w", "h", "button", "text", "value_name", "combo", "direction", "lines", "path", "summary", "reason"]) {
+      assert.ok(name in props, `schema lost parameter "${name}"`);
+    }
+    assert.deepEqual([props.x.minimum, props.x.maximum, props.y.minimum, props.y.maximum], [0, 1000, 0, 1000]);
+    assert.deepEqual([props.to_x.minimum, props.to_x.maximum, props.to_y.minimum, props.to_y.maximum], [0, 1000, 0, 1000]);
+    assert.deepEqual([props.w.minimum, props.w.maximum, props.h.minimum, props.h.maximum], [10, 500, 10, 500]);
+    assert.deepEqual([props.lines.minimum, props.lines.maximum], [1, 50]);
+    assert.deepEqual(props.button.enum, ["left", "right", "double"]);
+    assert.deepEqual(props.direction.enum, ["up", "down", "left", "right"]);
+    assert.equal(props.fields.items.properties.ref.type, "string");
+    assert.equal(props.fields.items.properties.label.type, "string");
+    assert.equal(props.fields.items.properties.text.type, "string");
+    assert.equal(props.fields.items.properties.value_name.type, "string");
+
+    // Dynamic-label, fill, reference, typing and safety guidance stay in the descriptions.
+    const desc = (p) => props[p].description || "";
+    for (const needle of ['"ref"', '"label"', '"fill"', "0-1000", '"effect"', '"zoom"', '"done"', '"blocked"', "max 3", "earlier step in the same batch"]) {
+      assert.ok(DESKTOP_TOOL.description.includes(needle), `tool description lost ${needle}`);
+    }
+    assert.match(desc("ref"), /'12'/);
+    assert.match(desc("label"), /earlier step/);
+    assert.match(desc("fields"), /ref or label/);
+    assert.match(desc("fields"), /value_name/);
+    assert.match(desc("value_name"), /--value/);
+    assert.match(desc("value_name"), /never invent/);
+    assert.match(desc("combo"), /cmd\+k/);
+    assert.match(desc("path"), /File > New/);
+    assert.match(desc("effect"), /irreversible/);
   });
 });
 

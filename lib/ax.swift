@@ -364,8 +364,35 @@ func screenLocked() -> Bool {
 
 func windowID(_ win: AXUIElement) -> CGWindowID? {
   var wid: CGWindowID = 0
-  guard let axWindowID, axWindowID(win, &wid) == .success, wid != 0 else { return nil }
-  return wid
+  if let axWindowID, axWindowID(win, &wid) == .success, wid != 0 { return wid }
+  return fallbackWindowID(win)
+}
+
+// fallbackWindowID matches CGWindowList entries for the window's app by PID, closest frame
+// (and title when set): public API fallback when _AXUIElementGetWindow is unavailable.
+func fallbackWindowID(_ win: AXUIElement) -> CGWindowID? {
+  var pid: pid_t = 0
+  guard AXUIElementGetPid(win, &pid) == .success, pid != 0 else { return nil }
+  let want = frame(win), title = clean(attr(win, "AXTitle"))
+  let info = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+  var best: (id: CGWindowID, score: CGFloat)? = nil
+  for w in info {
+    guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+          let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+          let b = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0 as CFDictionary) }),
+          b.width > 0, b.height > 0 else { continue }
+    let name = (w[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !title.isEmpty && !name.isEmpty && name != title { continue }
+    var score: CGFloat = 0
+    if !title.isEmpty { score += name.isEmpty ? 60 : 0 }
+    if let want {
+      score += abs(b.minX - want.minX) + abs(b.minY - want.minY) + abs(b.width - want.width) + abs(b.height - want.height)
+    }
+    if best == nil || score < best!.score { best = (id, score) }
+  }
+  guard let hit = best else { return nil }
+  if want != nil && hit.score > 200 { return nil } // far from the window's own frame: not the same window
+  return hit.id
 }
 
 func frame(_ el: AXUIElement) -> CGRect? {
@@ -680,14 +707,49 @@ func shortcut(_ app: NSRunningApplication, _ combo: String) -> Bool {
   return AXUIElementPerformAction(item, "AXPress" as CFString) == .success
 }
 
+// sckImage captures one window through public ScreenCaptureKit (macOS 14+), bridged
+// synchronously with a timeout so CLI callers stay synchronous.
+func sckImage(_ wid: CGWindowID) -> CGImage? {
+  guard #available(macOS 14.0, *) else { return nil }
+  let sem = DispatchSemaphore(value: 0)
+  var out: CGImage?
+  Task {
+    do {
+      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+      if let w = content.windows.first(where: { $0.windowID == wid }) {
+        let cfg = SCStreamConfiguration()
+        let scale = (NSScreen.screens.first { $0.frame.intersects(w.frame) } ?? NSScreen.main)?.backingScaleFactor ?? 2
+        cfg.width = max(1, Int(w.frame.width * scale)); cfg.height = max(1, Int(w.frame.height * scale))
+        cfg.showsCursor = false
+        out = try await SCScreenshotManager.captureImage(
+          contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: cfg)
+      }
+    } catch { out = nil }
+    sem.signal()
+  }
+  if sem.wait(timeout: .now() + 10) == .timedOut { return nil }
+  return out
+}
+
+// captureByID: the zero-overhead SkyLight fast path first (covered windows, other Spaces),
+// then the public ScreenCaptureKit fallback when the private symbols are missing or fail.
+func captureByID(_ wid: CGWindowID) -> CGImage? {
+  if let slConnection, let slCapture {
+    var id = wid
+    if let arr = slCapture(slConnection(), &id, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0,
+       let raw = CFArrayGetValueAtIndex(arr, 0) {
+      return Unmanaged<CGImage>.fromOpaque(raw).takeUnretainedValue()
+    }
+  }
+  return sckImage(wid)
+}
+
 // shot captures one window's backing store, even covered or on another Desktop (needs Screen Recording).
 func captureWindowImage(_ win: AXUIElement) throws -> CGImage {
   if screenLocked() { try fail("the screen is locked: screenshots cannot work") }
-  guard var wid = windowID(win), let slConnection, let slCapture else { try fail("window capture is unavailable") }
-  guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0,
-        let raw = CFArrayGetValueAtIndex(arr, 0)
-  else { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
-  return Unmanaged<CGImage>.fromOpaque(raw).takeUnretainedValue()
+  guard let wid = windowID(win) else { try fail("window capture is unavailable") }
+  guard let img = captureByID(wid) else { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
+  return img
 }
 
 func shot(_ app: NSRunningApplication, _ win: AXUIElement, _ path: String) throws {
@@ -792,7 +854,7 @@ func captureFrame(_ win: AXUIElement, maxEdge: Int, quality: Double, thumbEdge: 
 // to the target window (popups such as a search dropdown included), ready for click --at.
 func ocr(_ app: NSRunningApplication, _ win: AXUIElement) throws {
   if screenLocked() { try fail("the screen is locked: capture cannot work") }
-  guard let wf = frame(win), let main = windowID(win), let slConnection, let slCapture else { try fail("window capture is unavailable") }
+  guard let wf = frame(win), let main = windowID(win) else { try fail("window capture is unavailable") }
   let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
   // the target first, then the app's other windows that overlap it, front to back, any
   // layer: a search dropdown or menu floats above the normal layer (WeChat's is layer 3)
@@ -806,12 +868,14 @@ func ocr(_ app: NSRunningApplication, _ win: AXUIElement) throws {
   }
   var any = false
   for (i, (id, r)) in wins.enumerated() {
-    var wid = id
-    guard let arr = slCapture(slConnection(), &wid, 1, 0x800)?.takeRetainedValue(), CFArrayGetCount(arr) > 0 else {
-      if i == 0 { try fail("capture returned nothing: grant Screen Recording to the app running macpilot") }
+    let img: CGImage
+    if i == 0 {
+      img = try captureWindowImage(win)
+    } else if let hit = captureByID(id) {
+      img = hit
+    } else {
       continue
     }
-    let img = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CGImage.self)
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate; req.usesLanguageCorrection = false
     req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
@@ -908,7 +972,7 @@ func watchPrompts() -> Never {
   Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in observe() }
   observe()
   print("watching \(name)"); fflush(stdout)
-  RunLoop.main.run()
+  withExtendedLifetime(observer) { RunLoop.main.run() }
   exit(0)
 }
 
@@ -1009,8 +1073,8 @@ func dispatch(_ cmd: String, _ rawArgs: [String]) throws {
   }
   let at = try pt(take("--at")), to = try pt(take("--to"))
   let lines = take("--lines").flatMap { Int32($0[0]) } ?? 5
-  let maxEdge = take("--max").flatMap { Int($0[0]) } ?? 1440
-  let quality = take("--quality").flatMap { Double($0[0]) } ?? 0.80
+  let maxEdge = take("--max").flatMap { Int($0[0]) } ?? 1024
+  let quality = take("--quality").flatMap { Double($0[0]) } ?? 0.65
   let thumbEdge = take("--thumb").flatMap { Int($0[0]) } ?? 320
   let cropBox: (Int, Int, Int, Int)? = try {
     guard let v = take("--crop") else { return nil }
